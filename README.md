@@ -13,7 +13,7 @@
 
 
 
-- [Output structure vignette (Markdown)](docs/vignettes/output_structure.md)
+- [Output structure vignette (Markdown)](docs/vignettes/output_structure.html)
 
 ## Notes
 
