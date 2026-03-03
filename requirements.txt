@@ -1,0 +1,12 @@
+# Python dependencies only (pip).
+# System tools like HMMER/MAFFT/HH-suite/Nextflow are documented in SYSTEM_REQUIREMENTS.md.
+biopython>=1.84
+numpy>=1.25
+pandas>=2.0
+matplotlib>=3.8
+scipy>=1.11
+tqdm>=4.66
+requests>=2.31
+ete3>=3.1
+logomaker>=0.8
+editdistance>=0.8

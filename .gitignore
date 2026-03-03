@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+
+# Nextflow
+.nextflow/
+.nextflow.log*
+work/
+log/
+trace.txt
+report.html
+timeline.html
+dag.html
+
+# Outputs
+shire_results/
+results/
+
+# OS
+.DS_Store

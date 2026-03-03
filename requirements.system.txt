@@ -1,0 +1,7 @@
+# System-level requirements (not pip-installable via requirements.txt)
+# Install with conda/apt/module system depending on your environment.
+nextflow
+hmmer
+mafft
+hhsuite
+colabfold  # optional: needed for OMIC MSA mode

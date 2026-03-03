@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _default_pipeline_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "pipeline"
+
+
+def _bool_to_nf(value: bool) -> str:
+    return "true" if value else "false"
+
+
+def run_pipeline(args: argparse.Namespace) -> int:
+    pipeline_dir = args.pipeline_dir.resolve()
+    nf_script = pipeline_dir / "Shire_main.nf"
+    nf_config = pipeline_dir / "nextflow_shire.config"
+
+    if not nf_script.exists():
+        print(f"Missing Nextflow script: {nf_script}", file=sys.stderr)
+        return 2
+    if not nf_config.exists():
+        print(f"Missing Nextflow config: {nf_config}", file=sys.stderr)
+        return 2
+
+    base_dir = args.base_dir.resolve() if args.base_dir else pipeline_dir
+    output_base = args.output_base.resolve() if args.output_base else (Path.cwd() / "shire_results")
+
+    cmd = [
+        "nextflow",
+        "run",
+        str(nf_script),
+        "-c",
+        str(nf_config),
+        "--subset",
+        str(args.subset.resolve()),
+        "--table",
+        str(args.table.resolve()),
+        "--mode",
+        args.mode,
+        "--base_dir",
+        str(base_dir),
+        "--output_base",
+        str(output_base),
+        "--start_from",
+        args.start_from,
+        "--run_noncritical",
+        _bool_to_nf(args.run_noncritical),
+    ]
+
+    if args.omic_msa:
+        cmd.extend(["--omic_msa", "true"])
+
+    if args.profile:
+        cmd.extend(["-profile", args.profile])
+
+    if args.resume:
+        cmd.append("-resume")
+
+    if args.nextflow_args:
+        extra = shlex.split(args.nextflow_args)
+        cmd.extend(extra)
+
+    env = os.environ.copy()
+    if args.work_dir:
+        env["NXF_WORK"] = str(args.work_dir.resolve())
+
+    print("Executing:", " ".join(shlex.quote(part) for part in cmd))
+    return subprocess.call(cmd, env=env)
+
+
+def show_paths(args: argparse.Namespace) -> int:
+    pipeline_dir = args.pipeline_dir.resolve()
+    print(f"pipeline_dir={pipeline_dir}")
+    print(f"nextflow_script={pipeline_dir / 'Shire_main.nf'}")
+    print(f"nextflow_config={pipeline_dir / 'nextflow_shire.config'}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Shire CLI for the PROMISE algorithm")
+    parser.add_argument(
+        "--pipeline-dir",
+        type=Path,
+        default=_default_pipeline_dir(),
+        help="Directory containing Shire_main.nf and companion scripts",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser("run", help="Run the Shire Nextflow pipeline")
+    run_parser.add_argument("--subset", type=Path, required=True, help="Text file with ENSG IDs")
+    run_parser.add_argument("--table", type=Path, required=True, help="CSV table with events")
+    run_parser.add_argument("--mode", choices=["c", "m"], required=True, help="c=cassette, m=mut_exclusive")
+    run_parser.add_argument(
+        "--start-from",
+        choices=["full", "transcripts", "align", "dates"],
+        default="full",
+        help="Start stage in the workflow",
+    )
+    run_parser.add_argument("--output-base", type=Path, default=None, help="Output root directory")
+    run_parser.add_argument("--base-dir", type=Path, default=None, help="Script base dir used inside pipeline")
+    run_parser.add_argument("--profile", default=None, help="Nextflow profile (e.g. slurm)")
+    run_parser.add_argument("--resume", action="store_true", help="Enable Nextflow resume")
+    run_parser.add_argument("--omic-msa", action="store_true", help="Enable OMIC MSA mode")
+    run_parser.add_argument(
+        "--no-run-noncritical",
+        action="store_true",
+        help="Disable non-critical step ANNOTATE_A3M",
+    )
+    run_parser.add_argument("--work-dir", type=Path, default=None, help="Set NXF_WORK directory")
+    run_parser.add_argument(
+        "--nextflow-args",
+        default="",
+        help="Raw extra arguments appended to nextflow command",
+    )
+    run_parser.set_defaults(func=run_pipeline)
+
+    paths_parser = subparsers.add_parser("paths", help="Show resolved pipeline paths")
+    paths_parser.set_defaults(func=show_paths)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "run":
+        args.run_noncritical = not args.no_run_noncritical
+
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
