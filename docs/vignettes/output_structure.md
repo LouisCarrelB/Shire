@@ -79,7 +79,7 @@ Shire/
 
 ### `phylogeny/`
 
-- `species_lits.csv`: species table enriched with OTT/NCBI mapping (future replacement of `species_list.csv`).
+- `species_lits.csv`: species table enriched with OTT/NCBI mapping.
 - `tree.nwk`: phylogenetic tree in Newick format.
 - `dating.txt`: dating output for the event.
 - `tree.svg`: rendered tree figure.
