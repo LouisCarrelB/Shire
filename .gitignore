@@ -18,6 +18,7 @@ dag.html
 # Outputs
 shire_results/
 results/
+site/
 
 # OS
 .DS_Store

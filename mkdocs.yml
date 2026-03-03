@@ -1,0 +1,24 @@
+site_name: Shire
+site_description: Documentation for Shire (PROMISE pipeline package)
+site_url: https://louiscarrelb.github.io/Shire/
+repo_url: https://github.com/LouisCarrelB/Shire
+repo_name: LouisCarrelB/Shire
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+
+markdown_extensions:
+  - admonition
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Output structure:
+      - Target layout: vignettes/output_structure.md
