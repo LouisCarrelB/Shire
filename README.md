@@ -1,11 +1,16 @@
 # Shire
 
-Version finale du repo package pour l'algo **PROMISE**.
+Shire is the final packaged version of the PROMISE algorithm for
+splicing-event analysis.
 
-## Contenu
+This repository currently packages the existing PROMISE workflow and scripts,
+while progressively moving toward a cleaner event-centered output layout.
 
-- `pipeline/` : scripts historiques PROMISE + workflow Nextflow `Shire_main.nf`
-- `src/shire/` : CLI Python (`shire`) pour lancer le workflow proprement
+## Repository structure
+
+- `pipeline/`: PROMISE legacy scripts and the Nextflow workflow (`Shire_main.nf`)
+- `src/shire/`: Python CLI (`shire`) to run the workflow
+- `docs/vignettes/`: long-form documentation and target output design
 
 ## Installation
 
@@ -17,38 +22,37 @@ pip install -U pip
 pip install -e .
 ```
 
-## Prérequis système
+## System requirements
 
-- `nextflow`
-- Outils externes de bioinfo (`HMMER`, `MAFFT`, `HH-suite`, et optionnellement `ColabFold`)
-- Entrées attendues par PROMISE (dossiers gènes/thoraxe, table événements)
+`requirements.txt` only covers Python packages.
+External command-line tools are documented in:
 
-Détail exact des binaires requis: voir [SYSTEM_REQUIREMENTS.md](SYSTEM_REQUIREMENTS.md).
-Liste compacte des binaires: [requirements.system.txt](requirements.system.txt).
+- [SYSTEM_REQUIREMENTS.md](SYSTEM_REQUIREMENTS.md)
+- [requirements.system.txt](requirements.system.txt)
 
-## Usage rapide
+## Quick start
 
 ```bash
 shire run \
-  --subset /chemin/subset_ENSG.txt \
-  --table /chemin/EVENT_of_interest.csv \
+  --subset /path/to/subset_ENSG.txt \
+  --table /path/to/EVENT_of_interest.csv \
   --mode c \
-  --output-base /chemin/output
+  --output-base /path/to/output
 ```
 
-Mode mutuellement exclusif:
+Mutually exclusive mode:
 
 ```bash
 shire run --subset subset.txt --table events.csv --mode m
 ```
 
-Afficher les chemins résolus du pipeline:
+Show resolved workflow paths:
 
 ```bash
 shire paths
 ```
 
-## Exécution Nextflow directe (sans CLI)
+## Run with Nextflow directly
 
 ```bash
 nextflow run pipeline/Shire_main.nf \
@@ -58,8 +62,35 @@ nextflow run pipeline/Shire_main.nf \
   --mode c
 ```
 
+## Output organization
+
+### Current output (legacy workflow)
+
+By default, outputs are written under `./shire_results` with a gene-first,
+legacy structure driven by current scripts.
+
+Typical path pattern:
+
+```text
+shire_results/
+  <GENE>/
+    Shire/<EVENT>/
+      msas_input/
+      New_alignement/exclusif_paths/
+      date_thoraxe/
+      date_a3m/
+```
+
+### Target output (planned)
+
+The target is an event-centered, self-contained layout (`event_<n>/` as the
+main unit). This is documented in the vignette:
+
+- [Output structure vignette (Markdown)](docs/vignettes/output_structure.md)
+- [Output structure vignette (LaTeX)](docs/vignettes/output_structure.tex)
+
 ## Notes
 
-- Profil par défaut: exécution locale.
-- Profil cluster SLURM disponible via `-profile slurm`.
-- Les sorties sont écrites par défaut dans `./shire_results`.
+- Default profile: local execution.
+- SLURM profile is available with `-profile slurm`.
+- You can resume Nextflow executions with `-resume`.
