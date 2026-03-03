@@ -55,8 +55,7 @@ Shire/
 - Easier reproducibility, debugging, and downstream analysis.
 - Clear split between MSA input, MSA output, and phylogeny artifacts.
 
-## LaTeX version
+## Alternate formats
 
-A publication-ready tree diagram is available in:
-
-- `docs/vignettes/output_structure.tex`
+- HTML: `docs/vignettes/output_structure.html`
+- LaTeX: `docs/vignettes/output_structure.tex`
