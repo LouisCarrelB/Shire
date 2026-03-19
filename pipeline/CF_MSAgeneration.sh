@@ -23,4 +23,4 @@ export RESULT_FOLDER="$output_dir"
 threads=${SLURM_CPUS_PER_TASK:-4}  # Default to 4 if SLURM_CPUS_PER_TASK is not set
 
 # Run colabfold_search with the correct number of threads
-colabfold_search --threads="$threads" --db-load-mode=2 "$fasta_file" "${COLABFOLD_DB}" "$RESULT_FOLDER" --filter 0
+colabfold_search --threads="$threads" --db-load-mode=2 "$fasta_file" "${COLABFOLD_DB}" "$RESULT_FOLDER"

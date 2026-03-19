@@ -4,7 +4,7 @@ nextflow.enable.dsl = 2
 /*
   Modes:
     --start_from full|transcripts|align|dates
-      - full / transcripts : TRANSCRIPTS -> ALIGN -> (REDISTRIB si mut_exclusive) -> (ANNOTATE_A3M si run_noncritical) -> dates
+      - full / transcripts : TRANSCRIPTS -> (CF via Nextflow si !msa_input_path) -> ALIGN -> (REDISTRIB si mut_exclusive) -> (ANNOTATE_A3M + MSA_ENTROPY si run_noncritical) -> dates
       - align              : saute TRANSCRIPTS, fait juste checks dossier event -> ALIGN -> ...
       - dates              : saute tout, vérifie juste que les fichiers nécessaires existent -> DATE_THORAXE + DATE_A3M
 
@@ -16,7 +16,7 @@ params.table          = params.table          ?: null
 params.mode           = params.mode           ?: null
 params.base_dir       = params.base_dir       ?: projectDir
 params.output_base    = params.output_base    ?: "${launchDir}/shire_results"
-params.omic_msa       = params.omic_msa       ?: false
+params.msa_input_path = params.msa_input_path ?: null
 params.start_from     = params.start_from     ?: "full"
 params.run_noncritical= (params.run_noncritical == null ? true : params.run_noncritical)
 
@@ -31,6 +31,8 @@ def start_mode = params.start_from.toString().toLowerCase()
 if( !['full','transcripts','align','dates'].contains(start_mode) ) {
   error "Invalid --start_from=${params.start_from} (allowed: full, transcripts, align, dates)"
 }
+
+def has_msa_input = params.msa_input_path != null && params.msa_input_path.toString().trim().length() > 0
 
 /* ---------------------------
  * 1) Build events list
@@ -104,9 +106,10 @@ process MAKE_EVENT_LIST {
  * --------------------------- */
 process TRANSCRIPTS {
   tag { "${gene}/${event}" }
-  errorStrategy 'ignore'
+  errorStrategy 'terminate'
+  debug true
   cpus 1
-  memory '32 GB'
+  memory '96 GB'
   time '72h'
 
   input:
@@ -120,17 +123,36 @@ process TRANSCRIPTS {
   set -euo pipefail
 
   shire_dir="Shire/${event}/"
-  gene_folder="${params.output_base}/${gene}"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
+  output_base_for_gene="\$(dirname "${params.output_base}")"
 
   mkdir -p "\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/" \
            "\${gene_folder}/\${shire_dir}/date_thoraxe/" \
            "\${gene_folder}/\${shire_dir}/date_a3m/"
 
-  omic_flag="${params.omic_msa ? 'true' : 'false'}"
+  cleanup() {
+    local exit_code=\$?
+    if [ \$exit_code -ne 0 ]; then
+      python3 "${projectDir}/reorganize_outputs.py" \
+        --gene "${gene}" \
+        --event "${event}" \
+        --output_base "\${gene_folder}" \
+        --msa-input-only 2>/dev/null || true
+      find "\${gene_folder}/\${shire_dir}" -mindepth 1 -maxdepth 1 \
+        ! -name "MSA_input" ! -name "error.txt" ! -name "ases.txt" \
+        -exec rm -rf {} + 2>/dev/null || true
+    fi
+  }
+  trap cleanup EXIT
+
   cmd=(python3 -u "${projectDir}/workflow_a3m_transcript.py"
     --gene "${gene}"
     --base_dir "${params.base_dir}"
-    --output_dir "${params.output_base}"
+    --output_dir "\${output_base_for_gene}"
     --shire_dir "\${shire_dir}"
     --event_type "${event_type}"
     --event_id "${event}"
@@ -138,13 +160,8 @@ process TRANSCRIPTS {
   if [ -n "${locus}" ]; then cmd+=(--locus "${locus}"); fi
   if [ -n "${can_id}" ]; then cmd+=(--can_id "${can_id}"); fi
   if [ -n "${alt_id}" ]; then cmd+=(--alt_id "${alt_id}"); fi
-  if [ "\${omic_flag}" = "true" ]; then cmd+=(--omic_msa); fi
+  if [ -n "${params.msa_input_path ?: ''}" ]; then cmd+=(--msa_input_path "${params.msa_input_path}"); fi
   "\${cmd[@]}"
-
-  if [ -f "\${gene_folder}/\${shire_dir}/Omic_MSA_error.txt" ]; then
-    echo "[ERROR] Omic_MSA_error.txt present for ${gene}/${event}" >&2
-    exit 1
-  fi
 
   echo "OK" > transcripts.done
   """
@@ -168,7 +185,11 @@ process CHECK_EVENT_DIR {
   set -euo pipefail
 
   shire_dir="Shire/${event}/"
-  gene_folder="${params.output_base}/${gene}"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
 
   if [ ! -d "\${gene_folder}/\${shire_dir}" ]; then
     echo "[ERROR] Missing folder: \${gene_folder}/\${shire_dir}" >&2
@@ -180,37 +201,102 @@ process CHECK_EVENT_DIR {
 }
 
 /* ---------------------------
- * 3) ALIGN
+ * 3) CF_MSA_LABEL (only when !msa_input_path)
  * --------------------------- */
-process ALIGN {
-  tag { "${gene}/${event}" }
-  errorStrategy 'ignore'
+process CF_MSA_LABEL {
+  tag { "${gene}/${event}/${label}" }
+  errorStrategy 'terminate'
   cpus 1
-  memory '32 GB'
+  memory '96 GB'
   time '72h'
 
   input:
-    tuple val(gene), val(event), val(locus), val(can_id), val(alt_id), path(done_in)
+    tuple val(gene), val(event), val(locus), val(can_id), val(alt_id), val(label), path(done_in)
 
   output:
-    tuple val(gene), val(event), val(locus), val(can_id), val(alt_id), path("align.done")
+    tuple val(gene), val(event), val(locus), val(can_id), val(alt_id), val(label), path("cf.done")
 
   script:
   """
   set -euo pipefail
 
   shire_dir="Shire/${event}/"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
+  query_dir="\${gene_folder}/\${shire_dir}/fastas_for_query/${label}"
+  output_dir="\${gene_folder}/\${shire_dir}/msas_input/${label}"
+  fasta_file="\${query_dir}/transcript.fasta"
+  info_file="\${query_dir}/info.txt"
 
-  python3 "${projectDir}/workflow_alignement.py" \
-    --gene "${gene}" \
-    --base_dir "${params.base_dir}" \
-    --output_dir "${params.output_base}" \
-    --shire_dir "\${shire_dir}" \
+  [ -f "\${fasta_file}" ] || { echo "[ERROR] Missing query FASTA: \${fasta_file}" >&2; exit 1; }
+  mkdir -p "\${output_dir}"
+
+  bash "${projectDir}/CF_MSAgeneration.sh" "\${fasta_file}" "\${output_dir}"
+
+  if [ -f "\${info_file}" ]; then
+    cp -f "\${info_file}" "\${output_dir}/info.txt"
+  fi
+
+  [ -f "\${output_dir}/0.a3m" ] || { echo "[ERROR] Missing generated A3M: \${output_dir}/0.a3m" >&2; exit 1; }
+  echo "OK" > cf.done
+  """
+}
+
+/* ---------------------------
+ * 4) ALIGN_LABEL
+ * --------------------------- */
+process ALIGN_LABEL {
+  tag { "${gene}/${event}/${label}" }
+  errorStrategy 'ignore'
+  cpus 1
+  memory '64 GB'
+  time '72h'
+
+  input:
+    tuple val(gene), val(event), val(locus), val(can_id), val(alt_id), val(label), path(done_in)
+
+  output:
+    tuple val(gene), val(event), val(locus), val(can_id), val(alt_id), val(label), path("align_label.done")
+
+  script:
+  """
+  set -euo pipefail
+
+  shire_dir="Shire/${event}/"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
+  output_base_for_gene="\$(dirname "${params.output_base}")"
+  label_dir="\${gene_folder}/\${shire_dir}/msas_input/${label}"
+  info_file="\${label_dir}/info.txt"
+  a3m_file="\${label_dir}/0.a3m"
+
+  [ -f "\${info_file}" ] || { echo "[ERROR] Missing info.txt: \${info_file}" >&2; exit 1; }
+  [ -f "\${a3m_file}" ] || { echo "[ERROR] Missing 0.a3m: \${a3m_file}" >&2; exit 1; }
+
+  gene_id_query="\$(grep -m1 '^GeneID:' "\${info_file}" | cut -d':' -f2- | xargs || true)"
+  transcript_id="\$(grep -m1 '^TranscriptID:' "\${info_file}" | cut -d':' -f2- | xargs || true)"
+
+  [ -n "\${gene_id_query}" ] || { echo "[ERROR] GeneID not found in \${info_file}" >&2; exit 1; }
+  [ -n "\${transcript_id}" ] || { echo "[ERROR] TranscriptID not found in \${info_file}" >&2; exit 1; }
+
+  python3 "${projectDir}/Alignement_ESG.py" \
+    "${gene}" \
+    "\${transcript_id}" \
+    "\${a3m_file}" \
+    "\${gene_id_query}" \
+    "\${output_base_for_gene}" \
+    "\${shire_dir}" \
     --event_type "${event_type}" \
     --filter_cassette 0.0 \
     --extand
 
-  echo "OK" > align.done
+  echo "OK" > align_label.done
   """
 }
 
@@ -232,30 +318,35 @@ process CHECK_READY_ALIGN {
   set -euo pipefail
 
   shire_dir="Shire/${event}/"
-  gene_folder="${params.output_base}/${gene}"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
   alignment_dir="\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/"
   thoraxe_table="\${gene_folder}/thoraxe/s_exon_table.csv"
 
   [ -f "\${thoraxe_table}" ] || { echo "[ERROR] Missing: \${thoraxe_table}" >&2; exit 1; }
 
-  [ -f "\${alignment_dir}/alt_ali.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/alt_ali.fasta" >&2; exit 1; }
   [ -f "\${alignment_dir}/can_ali.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/can_ali.fasta" >&2; exit 1; }
-
-  [ -f "\${alignment_dir}/seed_ALT.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/seed_ALT.fasta" >&2; exit 1; }
   [ -f "\${alignment_dir}/seed_CAN.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/seed_CAN.fasta" >&2; exit 1; }
+  if [ "${event_type}" != "cassette" ] && [ "${has_msa_input ? 'true' : 'false'}" != "true" ]; then
+    [ -f "\${alignment_dir}/alt_ali.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/alt_ali.fasta" >&2; exit 1; }
+    [ -f "\${alignment_dir}/seed_ALT.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/seed_ALT.fasta" >&2; exit 1; }
+  fi
 
   echo "OK" > align.done
   """
 }
 
 /* ---------------------------
- * 4) REDISTRIB (mut_exclusive)
+ * 5) REDISTRIB (mut_exclusive)
  * --------------------------- */
 process REDISTRIB {
   tag { "${gene}/${event}" }
   errorStrategy 'ignore'
   cpus 1
-  memory '32 GB'
+  memory '64 GB'
   time '72h'
 
   input:
@@ -272,12 +363,17 @@ process REDISTRIB {
   set -euo pipefail
 
   shire_dir="Shire/${event}/"
-  gene_folder="${params.output_base}/${gene}"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
+  output_base_for_gene="\$(dirname "${params.output_base}")"
   alignment_dir="\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/"
 
-  python3 -u "${projectDir}/Prepare_redistribution.py" "${gene}" "${params.base_dir}" "${params.output_base}" "\${shire_dir}"
+  python3 -u "${projectDir}/Prepare_redistribution.py" "${gene}" "${params.base_dir}" "\${output_base_for_gene}" "\${shire_dir}"
 
-  python3 -u "${projectDir}/Redistribution.py" "${gene}" "${params.base_dir}" "${params.output_base}" "\${shire_dir}" \
+  python3 -u "${projectDir}/Redistribution.py" "${gene}" "${params.base_dir}" "\${output_base_for_gene}" "\${shire_dir}" \
     --treshold_filtration 1.3 \
     --treshold_softmax 0.7 \
     --ali_can "\${alignment_dir}/can_ali.fasta" \
@@ -308,7 +404,11 @@ process ANNOTATE_A3M {
   set -euo pipefail
 
   shire_dir="Shire/${event}/"
-  gene_folder="${params.output_base}/${gene}"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
   alignment_dir="\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/"
   msas_dir="\${gene_folder}/\${shire_dir}/msas_input"
   annot_script="${projectDir}/Annotated_a3m_by_exons_and_plot.py"
@@ -353,7 +453,55 @@ process ANNOTATE_A3M {
 }
 
 /* ---------------------------
- * 7) DATE_THORAXE
+ * 7) MSA_ENTROPY (noncritical)
+ * --------------------------- */
+process MSA_ENTROPY {
+  tag { "${gene}/${event}" }
+  errorStrategy 'ignore'
+  cpus 1
+  memory '8 GB'
+  time '12h'
+
+  input:
+    tuple val(gene), val(event), val(locus), val(can_id), val(alt_id), path(done_in)
+
+  output:
+    tuple val(gene), val(event), val(locus), val(can_id), val(alt_id), path("msa_entropy.done")
+
+  script:
+  """
+  set -euo pipefail
+
+  shire_dir="Shire/${event}/"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
+  alignment_dir="\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/"
+  qc_script="${projectDir}/MSA_entropy_plot.py"
+
+  if [ ! -f "\${qc_script}" ]; then
+    echo "[WARN] MSA_entropy_plot.py not found. Skipping."
+    echo "OK" > msa_entropy.done
+    exit 0
+  fi
+
+  if [ ! -d "\${alignment_dir}" ]; then
+    echo "[WARN] Alignment directory not found. Skipping."
+    echo "OK" > msa_entropy.done
+    exit 0
+  fi
+
+  python3 -u "\${qc_script}" "\${alignment_dir}" \
+    || echo "[WARN] MSA_entropy_plot failed for ${gene}/${event}"
+
+  echo "OK" > msa_entropy.done
+  """
+}
+
+/* ---------------------------
+ * 8) DATE_THORAXE
  * --------------------------- */
 process DATE_THORAXE {
   tag { "${gene}/${event}" }
@@ -366,14 +514,18 @@ process DATE_THORAXE {
     tuple val(gene), val(event)
 
   output:
-    path "date_thoraxe.done", optional: true
+    tuple val(gene), val(event), path("date_thoraxe.done")
 
   script:
   """
   set -euo pipefail
 
   shire_dir="Shire/${event}/"
-  gene_folder="${params.output_base}/${gene}"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
   alignment_dir="\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/"
   thoraxe_date_dir="\${gene_folder}/\${shire_dir}/date_thoraxe/"
   thoraxe_table="\${gene_folder}/thoraxe/s_exon_table.csv"
@@ -395,7 +547,7 @@ process DATE_THORAXE {
 }
 
 /* ---------------------------
- * 8) DATE_A3M
+ * 9) DATE_A3M
  * --------------------------- */
 process DATE_A3M {
   tag { "${gene}/${event}" }
@@ -408,14 +560,18 @@ process DATE_A3M {
     tuple val(gene), val(event)
 
   output:
-    path "date_a3m.done", optional: true
+    tuple val(gene), val(event), path("date_a3m.done")
 
   script:
   """
   set -euo pipefail
 
   shire_dir="Shire/${event}/"
-  gene_folder="${params.output_base}/${gene}"
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+  gene_folder="${params.output_base}"
   alignment_dir="\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/"
   a3m_date_dir="\${gene_folder}/\${shire_dir}/date_a3m/"
   thoraxe_table="\${gene_folder}/thoraxe/s_exon_table.csv"
@@ -433,6 +589,40 @@ process DATE_A3M {
   fi
 
   echo "OK" > date_a3m.done
+  """
+}
+
+/* ---------------------------
+ * 10) REORGANIZE_OUTPUTS
+ * --------------------------- */
+process REORGANIZE_OUTPUTS {
+  tag { "${gene}/${event}" }
+  errorStrategy 'terminate'
+  cpus 1
+  memory '4 GB'
+  time '6h'
+
+  input:
+    tuple val(gene), val(event), path(thoraxe_done), path(a3m_done)
+
+  output:
+    tuple val(gene), val(event), path("reorganize.done")
+
+  script:
+  """
+  set -euo pipefail
+
+  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
+    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
+    exit 1
+  fi
+
+  python3 -u "${projectDir}/reorganize_outputs.py" \
+    --gene "${gene}" \
+    --event "${event}" \
+    --output_base "${params.output_base}"
+
+  echo "OK" > reorganize.done
   """
 }
 
@@ -467,15 +657,63 @@ workflow {
     ? CHECK_EVENT_DIR(events_ch) \
     : TRANSCRIPTS(events_ch)
 
-  def align_ch = (start_mode == 'dates') \
-    ? CHECK_READY_ALIGN(events_ch) \
-    : ALIGN(tr_ch)
+  def expected_labels = (event_type == 'cassette' || has_msa_input) ? ['can'] : ['can', 'alt']
+
+  def pre_align_ch
+  if( start_mode == 'align' || start_mode == 'dates' || has_msa_input ) {
+    pre_align_ch = tr_ch
+  } else {
+    def cf_inputs_ch = tr_ch.flatMap { gene, event, locus, can_id, alt_id, done ->
+      expected_labels.collect { label -> tuple(gene, event, locus, can_id, alt_id, label, done) }
+    }
+
+    def cf_done_ch = CF_MSA_LABEL(cf_inputs_ch)
+
+    pre_align_ch = cf_done_ch
+      .map { gene, event, locus, can_id, alt_id, label, done ->
+        tuple([gene, event, locus, can_id, alt_id], label, done)
+      }
+      .groupTuple()
+      .map { key, labels, done_files ->
+        def expected = (expected_labels as Set)
+        def observed = (labels as Set)
+        if( observed != expected ) {
+          error "CF labels mismatch for ${key}: expected=${expected} observed=${observed}"
+        }
+        tuple(key[0], key[1], key[2], key[3], key[4], done_files[0])
+      }
+  }
+
+  def align_ch
+  if( start_mode == 'dates' ) {
+    align_ch = CHECK_READY_ALIGN(events_ch)
+  } else {
+    def align_inputs_ch = pre_align_ch.flatMap { gene, event, locus, can_id, alt_id, done ->
+      expected_labels.collect { label -> tuple(gene, event, locus, can_id, alt_id, label, done) }
+    }
+
+    def align_label_ch = ALIGN_LABEL(align_inputs_ch)
+
+    align_ch = align_label_ch
+      .map { gene, event, locus, can_id, alt_id, label, done ->
+        tuple([gene, event, locus, can_id, alt_id], label, done)
+      }
+      .groupTuple()
+      .map { key, labels, done_files ->
+        def expected = (expected_labels as Set)
+        def observed = (labels as Set)
+        if( observed != expected ) {
+          error "ALIGN labels mismatch for ${key}: expected=${expected} observed=${observed}"
+        }
+        tuple(key[0], key[1], key[2], key[3], key[4], done_files[0])
+      }
+  }
 
   def final_ch
   if( start_mode == 'dates' ) {
     // align_ch already from CHECK_READY_ALIGN
     final_ch = align_ch
-  } else if( event_type == 'cassette' ) {
+  } else if( event_type == 'cassette' || has_msa_input ) {
     final_ch = align_ch
   } else {
     final_ch = REDISTRIB(align_ch)
@@ -485,13 +723,25 @@ workflow {
     ? params.run_noncritical \
     : params.run_noncritical.toString().toBoolean()
 
-  def post_noncritical_ch = (run_noncritical && start_mode != 'dates') \
+  def post_annotate_ch = (run_noncritical && start_mode != 'dates') \
     ? ANNOTATE_A3M(final_ch) \
     : final_ch
+
+  def post_noncritical_ch = (run_noncritical && start_mode != 'dates') \
+    ? MSA_ENTROPY(post_annotate_ch) \
+    : post_annotate_ch
 
   def gene_event_ch = post_noncritical_ch.map { gene, event, locus, can_id, alt_id, done -> tuple(gene, event) }
 
   // dates always
-  DATE_THORAXE(gene_event_ch)
-  DATE_A3M(gene_event_ch)
+  def date_thoraxe_ch = DATE_THORAXE(gene_event_ch)
+  def date_a3m_ch = DATE_A3M(gene_event_ch)
+
+  def post_dates_ch = date_thoraxe_ch
+    .join(date_a3m_ch, by: [0, 1])
+    .map { gene, event, thoraxe_done, a3m_done ->
+      tuple(gene, event, thoraxe_done, a3m_done)
+    }
+
+  REORGANIZE_OUTPUTS(post_dates_ch)
 }

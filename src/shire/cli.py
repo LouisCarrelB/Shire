@@ -53,8 +53,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         _bool_to_nf(args.run_noncritical),
     ]
 
-    if args.omic_msa:
-        cmd.extend(["--omic_msa", "true"])
+    if args.msa_input_path:
+        cmd.extend(["--msa_input_path", str(args.msa_input_path.resolve())])
 
     if args.profile:
         cmd.extend(["-profile", args.profile])
@@ -107,7 +107,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--base-dir", type=Path, default=None, help="Script base dir used inside pipeline")
     run_parser.add_argument("--profile", default=None, help="Nextflow profile (e.g. slurm)")
     run_parser.add_argument("--resume", action="store_true", help="Enable Nextflow resume")
-    run_parser.add_argument("--omic-msa", action="store_true", help="Enable OMIC MSA mode")
+    run_parser.add_argument(
+        "--msa-input-path",
+        type=Path,
+        default=None,
+        help="Path to input FASTA/A3M (or directory) to convert/use as query alignment input",
+    )
     run_parser.add_argument(
         "--no-run-noncritical",
         action="store_true",

@@ -4,4 +4,4 @@ nextflow
 hmmer
 mafft
 hhsuite
-colabfold  # optional: needed for OMIC MSA mode
+colabfold  # optional: needed when generating A3M from query FASTA

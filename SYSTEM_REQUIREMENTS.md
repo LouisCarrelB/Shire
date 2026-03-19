@@ -19,7 +19,7 @@ The PROMISE/Shire pipeline also relies on external command-line tools.
 
 ## Optional / Mode-specific
 
-- `colabfold_search` (required when running the ColabFold/OMIC MSA step)
+- `colabfold_search` (required when running the ColabFold step to generate A3M from query FASTA)
   - used by `pipeline/CF_MSAgeneration.sh`
 
 ## Install Example (Conda)
@@ -37,7 +37,7 @@ for cmd in nextflow mafft hmmbuild hmmsearch hmmalign hmmemit hmmstat hhmake hha
 done
 ```
 
-For OMIC MSA mode:
+When `msa_input_path` is not provided (CF-generated A3M mode):
 
 ```bash
 command -v colabfold_search >/dev/null || echo "missing: colabfold_search"

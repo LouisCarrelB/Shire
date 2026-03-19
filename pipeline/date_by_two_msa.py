@@ -1484,15 +1484,27 @@ def main():
     enriched_can_alt(output_alt, msa_alt_file, ott_to_csv, output_alt_full, table_kind="alt")
 
 
-    try : 
+    try :
             #Run PastM
         run_PastML(final_nwk, output_tsv_path, output_folder)
             #Detect emergence node and plot tree
         emergence_node = detect_ancestral_and_emergence(tree_file, ott_to_csv,os.path.join(output_folder, "date.txt"))
-        render_annotated_tree(
-            tree_file,
-            os.path.join(output_folder, "annotated_tree.png"),
-        emergence_node_names=[emergence_node] if emergence_node else None          )
+        try:
+            render_annotated_tree(
+                tree_file,
+                os.path.join(output_folder, "annotated_tree.png"),
+                emergence_node_names=[emergence_node] if emergence_node else None
+            )
+        except Exception as e:
+            print(f"[WARN] PNG render failed: {e}")
+        try:
+            render_annotated_tree(
+                tree_file,
+                os.path.join(output_folder, "annotated_tree.svg"),
+                emergence_node_names=[emergence_node] if emergence_node else None
+            )
+        except Exception as e:
+            print(f"[WARN] SVG render failed: {e}")
 
     
    

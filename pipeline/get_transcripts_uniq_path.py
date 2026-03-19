@@ -394,39 +394,81 @@ def get_alternative_and_compare(
 
 
 def find_transcripts_by_paths(path_csv, ases_txt, can_id=None, alt_id=None):
-  
+
+    def _norm_tid(value: str) -> str:
+        """Normalize transcript IDs (trim + drop version suffix)."""
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        return raw.split(".", 1)[0]
+
+    def _cluster_contains(cluster_value: str, transcript_id: str) -> bool:
+        """
+        True if transcript_id is present in a TranscriptIDCluster string.
+        Cluster separators in ThorAxe are usually '/', but we also accept '|', ';', ','.
+        """
+        target = _norm_tid(transcript_id)
+        if not target:
+            return False
+        parts = [p.strip() for p in re.split(r"[|/;,]", str(cluster_value or "")) if p.strip()]
+        return any(_norm_tid(p) == target for p in parts)
+
+    def _pick_transcript_rows(transcript_id: str):
+        """
+        Select rows for a requested transcript ID.
+        Priority:
+        1) exact TranscriptIDCluster match
+        2) transcript contained in a larger TranscriptIDCluster
+        """
+        requested = str(transcript_id or "").strip()
+        if not requested:
+            return df_path.iloc[0:0]
+
+        exact = df_path[
+            df_path["TranscriptIDCluster"].astype(str).str.strip() == requested
+        ]
+        if not exact.empty:
+            return exact
+
+        return df_path[
+            df_path["TranscriptIDCluster"].apply(
+                lambda cluster: _cluster_contains(cluster, requested)
+            )
+        ]
+
     df_path = pd.read_csv(path_csv)
 
     if can_id and alt_id:
-       
-        #canonical_transcript = df_path[df_path['TranscriptIDCluster'].apply(lambda cluster: can_id in cluster.split('/'))]
-        #alternative_transcript = df_path[df_path['TranscriptIDCluster'].apply(lambda cluster: alt_id in cluster.split('/'))]
-        #canonical_transcript = df_path[df_path['TranscriptIDCluster']]
-        #alternative_transcript = df_path[df_path['TranscriptIDCluster']]
-       
+        can_id = str(can_id).strip()
+        alt_id = str(alt_id).strip()
 
-        alternative_transcript = df_path[df_path['TranscriptIDCluster'] == alt_id]
-        canonical_transcript = df_path[df_path['TranscriptIDCluster'] == can_id]
-                                
+        canonical_transcript = _pick_transcript_rows(can_id)
+        alternative_transcript = _pick_transcript_rows(alt_id)
 
         if canonical_transcript.empty:
             raise ValueError(f"Canonical transcript ID '{can_id}' not found in the path table.")
         if alternative_transcript.empty:
             raise ValueError(f"Alternative transcript ID '{alt_id}' not found in the path table.")
 
-        canonical_gene = canonical_transcript['GeneID'].values[0]
-        alternative_gene = alternative_transcript['GeneID'].values[0]
+        if len(canonical_transcript) > 1:
+            print(
+                f"[WARN] Several canonical clusters matched '{can_id}' in path table; "
+                f"using first row."
+            )
+        if len(alternative_transcript) > 1:
+            print(
+                f"[WARN] Several alternative clusters matched '{alt_id}' in path table; "
+                f"using first row."
+            )
 
-        # 'cheating' change the ids of gene if transcripts ids given
+        canonical_row = canonical_transcript.iloc[0]
+        alternative_row = alternative_transcript.iloc[0]
+        canonical_gene = str(canonical_row["GeneID"]).strip()
+        alternative_gene = str(alternative_row["GeneID"]).strip()
 
-        can_id = next(
-            (cluster for cluster in df_path['TranscriptIDCluster'] if cluster.strip() == can_id.strip()),
-            None
-        )
-        alt_id = next(
-            (cluster for cluster in df_path['TranscriptIDCluster'] if cluster.strip() == alt_id.strip()),
-            None
-        )
+        # Store the selected TranscriptIDCluster (possibly larger than requested ENST).
+        can_id = str(canonical_row["TranscriptIDCluster"]).strip()
+        alt_id = str(alternative_row["TranscriptIDCluster"]).strip()
         with open(ases_txt, 'r') as file:
             lines = file.readlines()
         updated_lines = []
@@ -497,7 +539,7 @@ def find_transcripts_by_paths(path_csv, ases_txt, can_id=None, alt_id=None):
 
         # Ajouter les transcritID_CAN, transcritID_ALT, et les gènes correspondants à la fin du fichier
         file.write(f"\ntranscritID_CAN : {can_id}\n")
-        file.write(f"transcritID_ALT : {alt_id} \n")
+        file.write(f"transcritID_ALT : {alt_id}\n")
 
     print(f"Les résultats ont été ajoutés et écrits dans {ases_txt}.")
 
@@ -854,51 +896,33 @@ def write_min_ases(
     transcripts_can: List[str],
     alt_exons: Optional[List[str]] = None,
     transcripts_alt: Optional[List[str]] = None,
-    
+
 ) -> None:
     """
-    Écrit un fichier ases.txt minimal avec :
-      CanonicalPath:
-      AlternativePath:
+    Écrit un fichier ases.txt avec uniquement les champs utilisés par le MSA input :
+      CanonicalPathGenes: <gènes CAN, séparés par '/'>  (si présents)
+      AlternativePathGenes: <gènes ALT, séparés par '/'>  (si présents)
 
-      CAN : <exons CAN séparés par '/'>
-      ALT : <exons ALT séparés par '/'>  (souvent vide)
-
-      GeneCAN: <tous les IDs, séparés par '/'>
-      geneALT: <tous les IDs, séparés par '/'>
-      
-      transcritID_CAN : <liste telle quelle; on conserve les '/' internes>
-      transcritID_ALT : <souvent vide>
+      transcritID_CAN : <transcrit(s) CAN>  (si présents)
+      transcritID_ALT : <transcrit(s) ALT>  (si présents)
     """
     def join_slash(xs: Optional[List[str]]) -> str:
         return "/".join(str(x) for x in xs) if xs else ""
 
-    # Pour les transcrits, on ne casse PAS les clusters qui contiennent déjà des '/'
-    # Si plusieurs clusters, on les sépare gentiment par " | " pour éviter d'ajouter
-    # des '/' externes qui brouilleraient la lecture.
     def join_transcripts(xs: Optional[List[str]]) -> str:
         return " | ".join(str(x) for x in xs) if xs else ""
-    
-    print
-    
-    rank = event_rank_in_ases_table(event_path, can_exons)
-    if rank is None:
-        rank = "N/A"
 
     with open(output_txt, "w", encoding="utf-8") as f:
-        f.write("CanonicalPath: \n")
-        f.write("AlternativePath: \n\n")
-
-        f.write(f"CAN : {join_slash(can_exons)}\n")
-        f.write(f"ALT : {join_slash(alt_exons)}\n\n")
-
-        f.write("GeneCAN: " + join_slash(genes_excl_can) + "\n")
-        f.write("GeneALT: " + join_slash(genes_excl_alt) + "\n\n")
-
-        f.write("transcritID_CAN : " + join_transcripts(transcripts_can) + "\n")
-        f.write("transcritID_ALT : " + join_transcripts(transcripts_alt) + "\n")
-
-        f.write(f"\nEvent rank: {rank}\n")
+        if genes_excl_can:
+            f.write("CanonicalPathGenes: " + join_slash(genes_excl_can) + "\n")
+        if genes_excl_alt:
+            f.write("AlternativePathGenes: " + join_slash(genes_excl_alt) + "\n")
+        if genes_excl_can or genes_excl_alt:
+            f.write("\n")
+        if transcripts_can:
+            f.write("transcritID_CAN : " + join_transcripts(transcripts_can) + "\n")
+        if transcripts_alt:
+            f.write("transcritID_ALT : " + join_transcripts(transcripts_alt) + "\n")
 
 
 import pandas as pd

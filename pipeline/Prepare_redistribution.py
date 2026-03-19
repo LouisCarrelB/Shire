@@ -22,46 +22,6 @@ from Alignement_ESG import generate_hmmer
 
 
 
-def extract_aligned_sequences_and_ids(alignment_file):
-    # Initialiser les variables pour stocker les séquences et les identifiants
-    query_seq = ""
-    last_template_seq = ""
-    query_id = ""
-    template_id = ""
-
-    # Ouvrir le fichier d'alignement et parcourir les lignes
-    with open(alignment_file, "r") as f:
-        query_found = False
-        for line in f:
-            # Extraire l'ID après le premier '>'
-            if line.startswith(">") and not template_id:
-                template_id = line.split()[0][1:]  # Extraire l'ID sans le '>'
-
-            # Extraire l'ID de la Query (première occurrence de 'Query')
-            if line.startswith("Query") and not query_id:
-                query_id = line.split()[1]  # Extraire l'ID près de 'Query'
-
-            # Extraire la première séquence Query (première fois que "Q " apparaît)
-            if line.startswith("Q ") and not query_found:
-                seq_parts = line.split()
-                if len(seq_parts) > 2:  # Vérifier que la ligne contient bien la séquence
-                    query_seq = seq_parts[3]  # Prendre la première séquence
-                    query_found = True  # On a trouvé la première occurrence de Q
-
-            # Extraire la dernière séquence Template (chaque fois que "T " apparaît)
-            if line.startswith("T "):
-                seq_parts = line.split()
-                if len(seq_parts) > 2:  # Vérifier que la ligne contient bien la séquence
-                    last_template_seq = seq_parts[3]  # Mise à jour à chaque ligne T
-
-    # Retourner l'ID de la Query, l'ID du Template, la première séquence Query et la dernière séquence Template
-    return query_id, template_id, query_seq, last_template_seq
-
-
-
-
-
-
 def clean_msa(input_file, gap_threshold=1.0, reference_id=None, format="fasta", suffixe=None):
     """
     Charge un MSA et supprime les colonnes trop gapées.
@@ -114,13 +74,6 @@ def clean_msa(input_file, gap_threshold=1.0, reference_id=None, format="fasta", 
 
     return new_alignment
 
-
-def align_hmm_profiles(hmm1_file, hmm2_file, output_aln_file):
-    cmd = f"hhalign -i {hmm1_file} -t {hmm2_file} -o {output_aln_file} -v 0"
-    subprocess.run(cmd, shell=True, check=True)
-
-
-
 def align_sequences_with_mafft(input_fasta, output_fasta):
     """
     Aligne les séquences en utilisant MAFFT.
@@ -134,74 +87,65 @@ def align_sequences_with_mafft(input_fasta, output_fasta):
 
 
 
-def align_mafft_seed(seed_raw_can,seed_raw_alt,seed_can_fasta_path,seed_alt_fasta_path,base_path,can_gene,alt_gene,seed_aligned,seed_aligned_hmm,hmm_can,hmm_alt) :
+def align_mafft_seed(seed_raw_can,seed_raw_alt,seed_can_fasta_path,seed_alt_fasta_path,base_path,can_gene,alt_gene,seed_aligned,seed_aligned_hmm) :
+    def _fallback_copy_raw_seed(reason):
+        print(f"[WARN] {reason}")
+        print("[WARN] Fallback: copy raw seed files without re-alignment.")
+        shutil.copy(seed_raw_can, seed_can_fasta_path)
+        shutil.copy(seed_raw_alt, seed_alt_fasta_path)
 
-    # If hmm_can,hmm_alt are given we align both profil
-    if hmm_can and hmm_alt:
-        hmm_ali  = os.path.join(base_path, "hmm_alignment.a3m")
-        align_hmm_profiles(hmm_can, hmm_alt,hmm_ali )
-        print("Alignement des profils HMM effectué.")
-        ID1, ID2, aligned_consensus1, aligned_consensus2 = extract_aligned_sequences_and_ids(hmm_ali)
+    try:
+        print("Alignement with MAFFT")
 
-        if not aligned_consensus1 and not aligned_consensus2:
-            print("Not possible to align the two events")
+        # clean the two MSAs
+        clean_can = clean_msa(seed_raw_can, reference_id=can_gene, format="fasta", suffixe="_can")
+        clean_alt = clean_msa(seed_raw_alt, reference_id=alt_gene, format="fasta", suffixe="_alt")
 
-            shutil.copy(seed_raw_can, seed_can_fasta_path)
-            shutil.copy(seed_raw_alt, seed_alt_fasta_path)
+        # make a common MSA for both can and alt
+        common_msa_unaligned = os.path.join(base_path, "common_seed_msa_unaligned.fasta")
+        with open(common_msa_unaligned, "w") as out_handle:
+            SeqIO.write(list(clean_can) + list(clean_alt), out_handle, "fasta")
 
-            return 
-        
-        else : 
-            #
-            print("Alignement with MAFFT")
-            #clean the two MSAs 
-            
-            clean_can = clean_msa(seed_raw_can, reference_id=can_gene, format="fasta", suffixe="_can")
-            clean_alt = clean_msa(seed_raw_alt, reference_id=alt_gene, format="fasta", suffixe="_alt")
+        # Align the cleaned sequences with MAFFT
+        align_sequences_with_mafft(common_msa_unaligned, seed_aligned)
 
+        # Separate the seed_aligned into two files
+        can_aligned = []
+        alt_aligned = []
+        for record in SeqIO.parse(seed_aligned, "fasta"):
+            if record.id.endswith("_can"):
+                can_aligned.append(record)
+            elif record.id.endswith("_alt"):
+                alt_aligned.append(record)
 
-            # make a common MSA for both can and alt 
-            common_msa_unaligned = os.path.join(base_path, "common_seed_msa_unaligned.fasta")
-            
+        if not can_aligned or not alt_aligned:
+            raise ValueError("MAFFT output does not contain both '_can' and '_alt' records.")
 
-            with open(common_msa_unaligned, "w") as out_handle:
-                SeqIO.write(list(clean_can) + list(clean_alt), out_handle, "fasta")
+        for rec in can_aligned:
+            rec.id = rec.id.removesuffix("_can")
+            rec.name = rec.name.removesuffix("_can")
+            rec.description = rec.description.replace("_can", "")
 
-            
+        for rec in alt_aligned:
+            rec.id = rec.id.removesuffix("_alt")
+            rec.name = rec.name.removesuffix("_alt")
+            rec.description = rec.description.replace("_alt", "")
 
-            # Align the cleaned sequences with MAFFT
-            align_sequences_with_mafft(common_msa_unaligned, seed_aligned)
+        # Write the aligned sequences to the output files
+        with open(seed_can_fasta_path, "w") as can_handle:
+            SeqIO.write(can_aligned, can_handle, "fasta")
+        with open(seed_alt_fasta_path, "w") as alt_handle:
+            SeqIO.write(alt_aligned, alt_handle, "fasta")
 
-            # Separate the seed_aligned into two files
-
-            can_aligned = []
-            alt_aligned = []
-            for record in SeqIO.parse(seed_aligned, "fasta"):
-                if record.id.endswith("_can"):
-                    can_aligned.append(record)
-                elif record.id.endswith("_alt"):
-                    alt_aligned.append(record)
-
-            for rec in can_aligned:
-                rec.id = rec.id.removesuffix("_can")
-                rec.name = rec.name.removesuffix("_can")          
-                rec.description = rec.description.replace("_can", "")  
-        
-
-            for rec in alt_aligned:
-                rec.id = rec.id.removesuffix("_alt")
-                rec.name = rec.name.removesuffix("_alt")
-                rec.description = rec.description.replace("_alt", "")
-
-            # Write the aligned sequences to the output files
-            with open(seed_can_fasta_path, "w") as can_handle:
-                SeqIO.write(can_aligned, can_handle, "fasta")
-            with open(seed_alt_fasta_path, "w") as alt_handle:
-                SeqIO.write(alt_aligned, alt_handle, "fasta")
-
+        try:
             generate_hmmer(seed_aligned, seed_aligned_hmm)
-      
-            return 
+        except Exception as exc:
+            print(f"[WARN] Failed to build unified seed HMM: {exc}")
+
+        return
+    except Exception as exc:
+        _fallback_copy_raw_seed(f"MAFFT seed alignment failed: {exc}")
+        return
         
 def align_to_query(ori_input, query_record):
     """
@@ -364,11 +308,6 @@ if __name__ == '__main__':
     seed_raw_can = os.path.join(base_path, "can_seed_V1.fasta")
     seed_raw_alt = os.path.join(base_path, "alt_seed_V1.fasta")
 
-    #Input HMM 
-    can_hmm_path = os.path.join(base_path, "can_event.hmm")
-    alt_hmm_path = os.path.join(base_path, "alt_event.hmm")
-
-    
     #output aligned 
     seed_can_fasta_path = os.path.join(base_path, "seed_CAN.fasta")
     seed_alt_fasta_path = os.path.join(base_path, "seed_ALT.fasta")
@@ -396,7 +335,7 @@ if __name__ == '__main__':
 
 
 
-    align_mafft_seed(seed_raw_can,seed_raw_alt,seed_can_fasta_path,seed_alt_fasta_path,base_path,can_gene,alt_gene,seed_unified_aligned, seed_unified_aligned_hmm,hmm_can = can_hmm_path ,hmm_alt = alt_hmm_path)
+    align_mafft_seed(seed_raw_can,seed_raw_alt,seed_can_fasta_path,seed_alt_fasta_path,base_path,can_gene,alt_gene,seed_unified_aligned, seed_unified_aligned_hmm)
 
     main_align_big_msa(can_ori=can_fasta_path,
         alt_ori=alt_fasta_path,

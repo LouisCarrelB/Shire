@@ -826,6 +826,7 @@ def filtered_msa(ali, treshold, hmm, output_dir,seed_ali,output_txt,path,evalue_
     """
     filtered = []
     annotated = []
+    print(f"[DEBUG filtered_msa] path={path} nseq={len(ali)} nseed={len(seed_ali)} hmm={hmm}")
 
     # Consensus & longueur utile
     consensus = consensus_from_msa(ali)
@@ -915,7 +916,24 @@ def filtered_msa(ali, treshold, hmm, output_dir,seed_ali,output_txt,path,evalue_
         bit = float(bit) if bit != "inf" else None
 
         if bit is not None:
-            bit_per_res = bit / clean_len
+            # len sequence de rec
+            try:
+                seq_no_gap = rec.seq.replace('-', '')
+            except Exception as exc:
+                # Debug info for Biopython Seq objects that do not expose str-like replace()
+                print(
+                    f"[DEBUG filtered_msa] seq.replace failed "
+                    f"idx={idx} id={rec.id!r} type={type(rec.seq)} "
+                    f"len={len(rec.seq)} error={exc!r}"
+                )
+                seq_no_gap = str(rec.seq).replace('-', '')
+                print(
+                    f"[DEBUG filtered_msa] fallback to str(seq) "
+                    f"idx={idx} id={rec.id!r} len_no_gap={len(seq_no_gap)}"
+                )
+
+            seq_len = len(seq_no_gap)
+            bit_per_res = bit / seq_len if seq_len > 0 else 0
             rec.description += f" (bit={bit:.2f}, bit/res={bit_per_res:.3f}, e-value={evalue:.2e})"
             if bit_per_res >= treshold and miss_inser == 0:
                 filtered.append(rec)
@@ -1069,5 +1087,4 @@ if __name__ == "__main__":
      
             
             
-
 

@@ -3,6 +3,7 @@ import sys
 import subprocess
 import shutil
 import argparse
+import tempfile
 
 import csv
 from pathlib import Path
@@ -149,10 +150,65 @@ def get_transcripts_from_ases(ases_txt):
     return canonical_transcript, alternative_transcript
 
 
+def write_msa_input_error(error_path: Path, message: str):
+    error_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(error_path, "w") as handle:
+        handle.write(message.rstrip() + "\n")
+
+
+def find_alignment_input(msa_input_path: str, gene_name: str):
+    if not msa_input_path:
+        return None
+
+    source = Path(msa_input_path)
+    if not source.is_dir():
+        return None
+
+    # Strict mode: msa_input_path must directly be the gene folder (e.g. .../ENSG...).
+    if source.name != gene_name:
+        return None
+
+    # Prefer FASTA inputs that are converted to A3M later. Keep search at folder root only.
+    patterns = ("*.fas", "*.fasta", "*.fa", "*.a3m")
+    for pattern in patterns:
+        candidates = sorted(p for p in source.glob(pattern) if p.name != "thoraxe.fa")
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def convert_alignment_to_a3m(input_path: Path, output_a3m: Path):
+    output_a3m.parent.mkdir(parents=True, exist_ok=True)
+    if input_path.suffix.lower() == ".a3m":
+        shutil.copy2(input_path, output_a3m)
+        return
+
+    with open(input_path) as f_in, open(output_a3m, "w") as f_out:
+        for line in f_in:
+            if line.startswith(">"):
+                f_out.write(line)
+            else:
+                f_out.write(line.strip().upper() + "\n")
+
+
+def rewrite_canonical_transcript_in_ases(ases_txt: Path, gene_id: str, transcript_id: str):
+    transcript_slash = transcript_id.replace("_", "/")
+    with open(ases_txt, "r") as handle:
+        lines = handle.readlines()
+    with open(ases_txt, "w") as handle:
+        for line in lines:
+            if line.startswith("CanonicalPathGenes:"):
+                handle.write(f"CanonicalPathGenes: {gene_id}\n")
+            elif line.lower().startswith("transcritid_can"):
+                handle.write(f"transcritID_CAN : {transcript_slash}\n")
+            else:
+                handle.write(line)
 
 
 
-def main(gene_name, base_dir, output_dir,shire_dir,event_type, event_id=None, alt_id=None, can_id=None, can_sequence=None, alt_sequence=None, omic_msa=None, len_max=None, locus=None, species_locus=None):
+
+
+def main(gene_name, base_dir, output_dir,shire_dir,event_type, event_id=None, alt_id=None, can_id=None, can_sequence=None, alt_sequence=None, msa_input_path=None, len_max=None, locus=None, species_locus=None):
 
     gene_dir = os.path.join(output_dir, gene_name)
     output = os.path.join(gene_dir,shire_dir)
@@ -163,10 +219,7 @@ def main(gene_name, base_dir, output_dir,shire_dir,event_type, event_id=None, al
     os.makedirs(results_dir1, exist_ok=True)
     os.makedirs(msa_results_dir, exist_ok=True)
 
-    #if omic_msa_error exist we remove it
-    omic_msa_error_path = os.path.join(output, 'Omic_MSA_error.txt')
-    if os.path.exists(omic_msa_error_path):
-        os.remove(omic_msa_error_path)
+    error_path = Path(os.path.join(output, 'error.txt'))
    
 
     print(f"Generating ases.txt for gene {gene_name}")
@@ -219,359 +272,191 @@ def main(gene_name, base_dir, output_dir,shire_dir,event_type, event_id=None, al
   
     
 
-#############
-### OMIC MSA#
-#############
+    if msa_input_path:
+        print("MSA input path mode selected")
 
+        # Start from a clean layout so downstream only sees can/alt folders.
+        if os.path.exists(results_dir1):
+            shutil.rmtree(results_dir1)
+        if os.path.exists(msa_results_dir):
+            shutil.rmtree(msa_results_dir)
+        os.makedirs(results_dir1, exist_ok=True)
+        os.makedirs(msa_results_dir, exist_ok=True)
 
+        thoraxe_fa = Path(results_dir1) / "thoraxe.fa"
+        write_unaligned_msa(Path(gene_dir), thoraxe_fa)
 
-    if omic_msa :
-        print("Omic msa choosen")
+        selected_input = find_alignment_input(msa_input_path, gene_name)
+        if selected_input is None:
+            write_msa_input_error(
+                error_path,
+                (
+                    f"No input alignment file found from msa_input_path={msa_input_path}. "
+                    f"Expected a gene folder named '{gene_name}' containing *.fas/*.fasta/*.fa/*.a3m at its root."
+                ),
+            )
+            sys.exit(1)
+        print(f"Using input alignment file: {selected_input}")
 
+        query_dir = Path(results_dir1) / "can"
+        query_a3m = query_dir / "0.a3m"
+        convert_alignment_to_a3m(selected_input, query_a3m)
 
-### CASSETTE 
-        if event_type == "cassette" :
-            print("Cassette for OMIC MSA")
-            
-            write_unaligned_msa(Path(gene_dir), Path(gene_dir)/"thoraxe.fa")
-           
-            found_fasta = False                       
+        geneID, transcriptID = best_match_for_target(query_a3m, thoraxe_fa)
+        if geneID is None or transcriptID is None:
+            write_msa_input_error(
+                error_path,
+                "Input alignment does not match any thoraxe sequence",
+            )
+            sys.exit(1)
 
-            for root, dirs, files in os.walk(gene_dir):
-                for file in files:
-                    if file.endswith(".fas"):
-                 
-                        found_fasta = True           
-                        fasta_file = os.path.join(root, file)
-                        new_fasta_file = os.path.join(root, "0.a3m")
+        transcript_slash = transcriptID.replace("_", "/")
+        can_dir = Path(msa_results_dir) / "can"
+        can_dir.mkdir(parents=True, exist_ok=True)
+        final_a3m_path = can_dir / "0.a3m"
+        shutil.copy2(query_a3m, final_a3m_path)
+        with open(can_dir / "info.txt", "w") as handle:
+            handle.write(f"GeneID: {geneID}\n")
+            handle.write(f"TranscriptID: {transcript_slash}\n")
 
-                        with open(fasta_file) as f_in, open(new_fasta_file, "w") as f_out:
-                            for line in f_in:
-                                if line.startswith(">"):
-                                    f_out.write(line)
-                                else:
-                                    f_out.write(line.strip().upper() + "\n")
- 
-            if not found_fasta:
-                with open(os.path.join(output, "Omic_MSA_error.txt"), "w") as f:
-                    f.write("No .fas file found in the query directory\n")        
-            geneID, transcriptID = best_match_for_target(Path(gene_dir)/"0.a3m", Path(gene_dir)/"thoraxe.fa") 
-
-            
-            # move 0.a3m in the directory 'output'/input_MSA/geneID/transcriptID
-            if geneID is None or transcriptID is None:
-                print("No matching geneID and transcriptID found.")
-                with open(os.path.join(output, 'Omic_MSA_error.txt'), 'w') as f:
-                    f.write("a3m does not matching good with any thoraxe sequences\n")
-                sys.exit(1)
-            
-            if len(transcriptID) > 100 :
-                print("TranscriptID is too long, truncating to 255 characters.")
-                transcriptID_shorten = transcriptID[:100]
-            else :
-                transcriptID_shorten = transcriptID
-
-            New_a3m_path = os.path.join(msa_results_dir, geneID, transcriptID_shorten)
-            os.makedirs(New_a3m_path, exist_ok=True)
-            final_a3m_path = Path(New_a3m_path) / '0.a3m'
-            shutil.move(os.path.join(gene_dir, '0.a3m'), final_a3m_path)
-            annotate_a3m_file_with_plot_identity(final_a3m_path)
-            generate_a3m_plot(final_a3m_path)
-            # add info.txt in the directory
-            info_file = os.path.join(msa_results_dir, geneID, transcriptID_shorten, 'info.txt')
-
-            with open(ases_txt, "r") as f:
-                for line in f:
+        if event_type == "cassette":
+            canonical_path = None
+            alternative_path = None
+            with open(ases_txt, "r") as handle:
+                for line in handle:
                     if line.startswith("CanonicalPath:"):
                         canonical_path = line.split(":", 1)[1].strip()
                     elif line.startswith("AlternativePath:"):
                         alternative_path = line.split(":", 1)[1].strip()
 
-            # if both are empty check line check in transcritID_CAN and transcritID_ALT if transcriptID is in it eg : transcritID_CAN : ENST00000525676 | ENST00000863272 | ENST00000323180/ENST00000690620/ENST00000863281/ENST00000863282/ENST00000939558/ENST00000960622
-          
-            if not canonical_path and not alternative_path:
-                print("Both canonical and alternative paths are empty, checking transcritID_CAN and transcritID_ALT")
-                with open(ases_txt, "r") as f:
-                    for line in f :
-                   
-                        if line.startswith("transcritID_CAN :"):
-                            can_ids = line.split(":", 1)[1].strip().split("|")
-                            print(can_ids)
-                            print(transcriptID.replace("_", "/"))
-                            if transcriptID.replace("_", "/") in [cid.strip() for cid in can_ids]:
-                                print(f"TranscriptID {transcriptID} found in transcritID_CAN")
-                                with open(info_file, 'w') as f:
-                                    f.write(f"GeneID: {geneID}\n")
-                                    f.write(f"TranscriptID: {transcriptID.replace('_', '/')}\n")
-                            else :  
-                                print(f"TranscriptID {transcriptID} not found in transcritID_CAN")
-                                with open(os.path.join(output, 'Omic_MSA_error.txt'), 'w') as f:
-                                    f.write("The OMIC MSA query do not contain the cassette exon\n")
-                                sys.exit(1)
-
-            
-            else : 
-                with open(info_file, 'w') as f:
-                    f.write(f"GeneID: {geneID}\n")
-                    f.write(f"TranscriptID: {transcriptID}\n")
-
-            
             path_table_csv = Path(gene_dir) / "thoraxe" / "path_table.csv"
-            with open(path_table_csv, newline='') as csvfile:
+            with open(path_table_csv, newline="") as csvfile:
                 reader = csv.DictReader(csvfile)
-                # on cherche la ligne cible (au moment de chercher TranscriptIDCluster on remplace les "-" par des "/"
-                target_row = next((row for row in reader if row["GeneID"] == geneID and row["TranscriptIDCluster"] == transcriptID.replace("_", "/")), None)
-            #Path of the Omic_MSA query
-            path = target_row["Path"]
-            
+                target_row = next(
+                    (
+                        row
+                        for row in reader
+                        if row["GeneID"] == geneID and row["TranscriptIDCluster"] == transcript_slash
+                    ),
+                    None,
+                )
 
-            if canonical_path in path:
-                print(f"Canonical path {canonical_path} found in {path}")
-            else : 
-                print(f"Canonical path {canonical_path} not found in {path}")
-                if alternative_path in path:
-                    print(f"Alternative path {alternative_path} found in {path}")
-                    with open(os.path.join(output, 'Omic_MSA_error.txt'), 'w') as f:
-                        f.write("The OMIC MSA query do not contain the cassette exon\n")
-                       
-                    sys.exit(1)
-                else :
-                    print(f"Alternative path {alternative_path} not found in {path}")
-                    print("No matching path found in the target row.")
-                    #create a file Omic_MSA_without_cassette.txt
-                    with open(os.path.join(output, 'Omic_MSA_error.txt'), 'w') as f:
-                        f.write("The OMIC MSA query do not contain the cassette exon\n")
-                       
-                    sys.exit(1)                 
-            with open(info_file, 'w') as f:
-                f.write(f"GeneID: {geneID}\n")
-                f.write(f"TranscriptID: {transcriptID.replace('_', '/')}\n")
-            ases_txt = os.path.join(output, 'ases.txt')             
-            with open(ases_txt, 'r') as f:
-                lines = f.readlines()
-            # 2) réécrire en remplaçant les deux champs   
-            with open(ases_txt, 'w') as f:
-                for line in lines:
-                    if line.startswith("CanonicalPathGenes:"):
-                        f.write(f"CanonicalPathGenes: {geneID}\n")
-                    elif line.lower().startswith("transcritid_can"):
-                        # on gère la casse « transcritID_CAN : »
-                        f.write(f"transcritID_CAN : {transcriptID.replace('_', '/')}\n")
-                    else:
-                  
-                        f.write(line)
- 
-
-### MUT EXCLUSIF 
-
-        if event_type == "mut_exclusive":
-            print("Mutually exclusive event with OMIC MSA")
-            # 1) Génération de thoraxe.fa et conversion de .fas → 0.a3m
-            write_unaligned_msa(Path(gene_dir), Path(gene_dir)/"thoraxe.fa")
-            found_fasta = False
-            for root, dirs, files in os.walk(gene_dir):
-                for fname in files:
-                    if fname.endswith(".fas"):
-                        found_fasta = True
-                        in_f = Path(root)/fname
-                        out = Path(root)/"0.a3m"
-                        with open(in_f) as fi, open(out, "w") as fo:
-                            for line in fi:
-                                if line.startswith(">"):
-                                    fo.write(line)
-                                else:
-                                    fo.write(line.strip().upper()+"\n")
-            if not found_fasta:
-                with open(Path(output)/"Omic_MSA_error.txt","w") as fe:
-                    fe.write("No .fas file found in the query directory\n")
+            if target_row is None:
+                write_msa_input_error(
+                    error_path,
+                    "Best-match transcript is absent from path_table.csv",
+                )
                 sys.exit(1)
 
-            # 2) Best‐match contre thoraxe.fa
-            geneID, transcriptID = best_match_for_target(
-                Path(gene_dir)/"0.a3m",
-                Path(gene_dir)/"thoraxe.fa"
-            )
-            if geneID is None or transcriptID is None or not geneID.startswith("ENSG0"):
-                with open(Path(output)/"Omic_MSA_error.txt","w") as fe:
-                    fe.write("Invalid geneID/transcriptID (must start with ENSG0)\n")
+            matched_path = target_row["Path"]
+            if canonical_path and canonical_path in matched_path:
+                print(f"Canonical path {canonical_path} found in {matched_path}")
+            elif alternative_path and alternative_path in matched_path:
+                write_msa_input_error(
+                    error_path,
+                    "Input alignment matches the alternative path; cassette exon is not included in CAN",
+                )
+                sys.exit(1)
+            elif canonical_path or alternative_path:
+                write_msa_input_error(
+                    error_path,
+                    "Input alignment does not match canonical/alternative cassette paths",
+                )
                 sys.exit(1)
 
-            # 3) Lecture des chemins canoniques et alternatifs depuis ases.txt
-            canonical_path = alternative_path = None
-            with open(ases_txt) as fa:
-                for line in fa:
-                    if line.startswith("CanonicalPath:"):
-                        canonical_path = line.split(":",1)[1].strip()
-                    elif line.startswith("AlternativePath:"):
-                        alternative_path = line.split(":",1)[1].strip()
+            rewrite_canonical_transcript_in_ases(Path(ases_txt), geneID, transcriptID)
+        else:
+            print("Mutually exclusive mode with msa_input_path: best-match transcript is stored in label can.")
 
-            # 4) Recherche des TranscriptIDCluster canoniques et alternatifs
-            path_table = Path(gene_dir)/"thoraxe"/"path_table.csv"
-            canonical_tid = alt_tid = None
-            with open(path_table, newline="") as csvf:
-                reader = csv.DictReader(csvf)
-                for row in reader:
-                    if row["GeneID"] != geneID:
-                        continue
-                    if row["Path"] == canonical_path:
-                        canonical_tid = row["TranscriptIDCluster"]
-                    elif row["Path"] == alternative_path:
-                        alt_tid = row["TranscriptIDCluster"]
-            if not canonical_tid or not alt_tid:
-                raise RuntimeError("Impossible to find both canonical and alternative in path_table.csv")
-
-            # 5) Préparation des répertoires de sortie
-            if len(canonical_tid) > 100 :
-                print("Canonical TranscriptIDCluster is too long, truncating to 255 characters.")
-                canonical_tid_path = canonical_tid[:100]
-            else :
-                canonical_tid_path = canonical_tid
-            if len(alt_tid) > 100 :
-                print("Alternative TranscriptIDCluster is too long, truncating to 255 characters.")
-                alt_tid_path = alt_tid[:100]
-            else :
-                alt_tid_path = alt_tid
-            
-
-            can_dir = Path(msa_results_dir)/geneID/canonical_tid_path.replace("/", "_")
-            alt_dir = Path(msa_results_dir)/geneID/alt_tid_path.replace("/", "_")
-            can_dir.mkdir(parents=True, exist_ok=True)
-            alt_dir.mkdir(parents=True, exist_ok=True)
-
-            src = Path(gene_dir)/"0.a3m"
-            cluster = transcriptID.replace("_","/")
-            # 6) Selon si c'est le canonique ou l'alternatif
-            if cluster == canonical_tid:
-                print("→ Found canonical transcript")
-                dest = can_dir/"0.a3m"
-                shutil.move(str(src), str(dest))
-                annotate_a3m_file_with_plot_identity(dest)
-                generate_a3m_plot(dest)
-                # créer un fichier vide pour l'alternatif
-                (alt_dir/"0.a3m").write_text("")
-                info_dir = can_dir
-            elif cluster == alt_tid:
-                print("→ Found alternative transcript")
-                dest = alt_dir/"0.a3m"
-                shutil.move(str(src), str(dest))
-                annotate_a3m_file_with_plot_identity(dest)
-                generate_a3m_plot(dest)
-                (can_dir/"0.a3m").write_text("")
-                info_dir = alt_dir
-            else:
-                with open(Path(output)/"Omic_MSA_error.txt","w") as fe:
-                    fe.write("TranscriptID is neither canonical nor alternative\n")
-                sys.exit(1)
-
-            # 7) Écriture de info.txt dans le bon dossier
-            with open(info_dir/"info.txt","w") as fi:
-                fi.write(f"GeneID: {geneID}\n")
-                fi.write(f"TranscriptID: {cluster}\n")
-                    
-############
-#### CF ####
-############
-
-        
-    else :
+    else:
+        def pick_cluster(cluster_field, transcript_hint=None):
+            if not cluster_field:
+                return None
+            candidates = [c.strip() for c in cluster_field.split("|") if c.strip()]
+            if not candidates:
+                return None
+            if transcript_hint:
+                hint = transcript_hint.strip()
+                for candidate in candidates:
+                    members = [t.strip() for t in candidate.split("/") if t.strip()]
+                    if hint == candidate or hint in members:
+                        return candidate
+            return candidates[0]
 
         if event_type == "cassette":
-            print(f"Generating FASTA files for gene {gene_name} with transcripts {canonical_transcript}, the canonical transcript (cassette)")
-
-
-            # If CAN_ID is given then we passby the conservation selection in the script Fasta_for_a3m.py
-            if can_id :
-                # Look if can_id is in the list of canonical transcripts
-                if not canonical_transcript:
-                    print("can_id provided but no canonical transcripts available to match")
-                    sys.exit(1)
-                can_list = [t.strip() for t in canonical_transcript.split("|") if t.strip()]
-                if can_id in can_list:
-                    canonical_transcript = can_id
-                    print(f"can_id {can_id} found in the list of canonical transcripts")
-                else:
-                    print(f"can_id {can_id} not found in the list of canonical transcripts")
-                    sys.exit(1)
-
-            fasta_generation_cmd = [
-                'python3',
-                os.path.join(base_dir, 'Fasta_for_a3m.py'),
-                gene_dir,
-                results_dir1,
-                canonical_transcript
-            ]
-            result = subprocess.run(fasta_generation_cmd, capture_output=True, text=True)
-
-            print(result.stdout)
-            print(result.stderr)
-            if result.returncode != 0:
-                print("Error generating FASTA files:")
-                print(result.stderr)
+            can_target = pick_cluster(canonical_transcript, can_id)
+            if not can_target:
+                print("Unable to resolve canonical transcript from ases.txt for cassette mode.")
                 sys.exit(1)
-            else:
-                print("FASTA files generated successfully.")
-
-        else :
-        
-            print(f"Generating FASTA files for gene {gene_name} with transcripts can : {canonical_transcript}, alt : {alternative_transcript}")
-            fasta_generation_cmd = [
-                'python3',
-                os.path.join(base_dir, 'Fasta_for_a3m.py'),
-                gene_dir,
-                results_dir1,
-                canonical_transcript,
-                alternative_transcript
-            ]
-            result = subprocess.run(fasta_generation_cmd, capture_output=True, text=True)
-
-
-            if result.returncode != 0:
-                print("Error generating FASTA files:")
-                print(result.stderr)
+            labeled_targets = {"can": can_target}
+        elif event_type == "mut_exclusive":
+            can_target = pick_cluster(canonical_transcript, can_id)
+            alt_target = pick_cluster(alternative_transcript, alt_id)
+            if not can_target or not alt_target:
+                print("Unable to resolve canonical/alternative transcripts from ases.txt for mut_exclusive mode.")
+                print(f"canonical_transcript={canonical_transcript!r}")
+                print(f"alternative_transcript={alternative_transcript!r}")
                 sys.exit(1)
-            else:
-                print("FASTA files generated successfully.")
+            labeled_targets = {"can": can_target, "alt": alt_target}
+        else:
+            print(f"Unsupported event_type={event_type!r}")
+            sys.exit(1)
 
-        # Step 4: Process each FASTA file with ColabFold
-        print("Running ColabFold on generated FASTA files...")
-        for root, dirs, files in os.walk(results_dir1):
-            for file in files:
-                if file.endswith('.fasta'):
-                    fasta_file = os.path.join(root, file)
-                    rel_path = os.path.relpath(root, results_dir1)
-                    output_subdir = os.path.join(msa_results_dir, rel_path)
-                    os.makedirs(output_subdir, exist_ok=True)
+        print(f"Labeled transcript targets: {labeled_targets}")
 
-                    a3m_file = os.path.join(output_subdir, '0.a3m')
-                    info_file_dest = os.path.join(output_subdir, 'info.txt')
+        # Start from a clean layout so downstream only sees can/alt folders.
+        if os.path.exists(results_dir1):
+            shutil.rmtree(results_dir1)
+        if os.path.exists(msa_results_dir):
+            shutil.rmtree(msa_results_dir)
+        os.makedirs(results_dir1, exist_ok=True)
+        os.makedirs(msa_results_dir, exist_ok=True)
 
-                    if os.path.exists(a3m_file) and os.path.exists(info_file_dest):
-                        print(f"'0.a3m' and 'info.txt' already exist in {output_subdir}, skipping.")
-                        
-                        continue
+        for label, target in labeled_targets.items():
+            label_query_dir = os.path.join(results_dir1, label)
+            os.makedirs(label_query_dir, exist_ok=True)
 
-                    print(f"Processing {fasta_file}...")
-                    colabfold_cmd = [
-                        'bash',
-                        os.path.join(base_dir, 'CF_MSAgeneration.sh'),
-                        fasta_file,
-                        output_subdir
-                    ]
-                    result = subprocess.run(colabfold_cmd, capture_output=True, text=True)
-                    if result.returncode != 0:
-                        print(f"Error processing {fasta_file}:")
-                        print(result.stderr)
-                    else:
-                        print(f"Successfully processed {fasta_file}")
+            with tempfile.TemporaryDirectory(prefix=f"shire_fasta_{label}_") as tmpdir:
+                fasta_generation_cmd = [
+                    'python3',
+                    os.path.join(base_dir, 'Fasta_for_a3m.py'),
+                    gene_dir,
+                    tmpdir,
+                    target,
+                ]
+                result = subprocess.run(fasta_generation_cmd, capture_output=True, text=True)
+                print(result.stdout)
+                print(result.stderr)
+                if result.returncode != 0:
+                    print("Error generating FASTA files:")
+                    print(result.stderr)
+                    sys.exit(1)
 
-                    info_file = os.path.join(root, 'info.txt')
-                    if os.path.exists(info_file):
-                        shutil.copy(info_file, info_file_dest)
-                        print(f"Copied info.txt to {output_subdir}")
-                    else:
-                        print(f"No info.txt found in {root}")
+                generated_fastas = sorted(Path(tmpdir).rglob("transcript.fasta"))
+                if not generated_fastas:
+                    print(f"No transcript.fasta generated for label={label}, target={target}")
+                    sys.exit(1)
+
+                selected_fasta = generated_fastas[0]
+                selected_info = selected_fasta.with_name("info.txt")
+
+                query_fasta = os.path.join(label_query_dir, "transcript.fasta")
+                query_info = os.path.join(label_query_dir, "info.txt")
+                shutil.copy2(selected_fasta, query_fasta)
+                if selected_info.exists():
+                    shutil.copy2(selected_info, query_info)
                 else:
-                    print(f"Skipping non-FASTA file: {file}")
+                    with open(query_info, "w") as f:
+                        f.write(f"GeneID: {gene_name}\n")
+                        f.write(f"TranscriptID: {target}\n")
+
+                print(f"Prepared labeled query FASTA: {query_fasta}")
+
+        # CF generation is intentionally deferred to a dedicated Nextflow process.
+        # Keep placeholders so the expected can/alt layout is explicit.
+        for label in labeled_targets:
+            os.makedirs(os.path.join(msa_results_dir, label), exist_ok=True)
+        print("FASTA queries prepared. CF generation is deferred to Nextflow.")
 
     post_process_a3m_outputs(Path(msa_results_dir))
 
@@ -593,21 +478,24 @@ if __name__ == '__main__':
     parser.add_argument("--locus", help="Optional: locus of the gene.", default=None)
     parser.add_argument("-species_locus", help= "Optional: species of the gene locus for generating ases.txt (required if --locus is provided).", default="homo_sapiens")
 
-    #Module pour OMIC_MSA
-    parser.add_argument("--omic_msa", help = "Indicate if you want to use the OMIC_MSA module / défault false", action='store_true')
+    parser.add_argument(
+        "--msa_input_path",
+        help="Optional path to input FASTA/A3M (or directory) used as alignment input.",
+        default=None,
+    )
 
   
     args = parser.parse_args()
 
     # Guess query locus
     print("Event ID:", args.event_id)
-    if  args.event_id.startswith("BtaEX"):
+    if args.event_id and args.event_id.startswith("BtaEX"):
         print("Species guessed by event_id : bos_taurus")
         species_locus = "bos_taurus"
-    elif args.event_id.startswith("HsaEX"):
+    elif args.event_id and args.event_id.startswith("HsaEX"):
         print("Species guessed by event_id : homo_sapiens")
         species_locus = "homo_sapiens"
-    elif args.event_id.startswith("MmuEX"):
+    elif args.event_id and args.event_id.startswith("MmuEX"):
         print("Species guessed by event_id : mus_musculus")
         species_locus = "mus_musculus"
 
@@ -615,4 +503,19 @@ if __name__ == '__main__':
         species_locus = args.species_locus
 
     print(args.can_sequence)
-    main(args.gene, args.base_dir, args.output_dir, args.shire_dir, args.event_type, args.event_id, args.alt_id, args.can_id, args.can_sequence, args.alt_sequence,args.omic_msa, args.len_max, args.locus,species_locus)
+    main(
+        args.gene,
+        args.base_dir,
+        args.output_dir,
+        args.shire_dir,
+        args.event_type,
+        args.event_id,
+        args.alt_id,
+        args.can_id,
+        args.can_sequence,
+        args.alt_sequence,
+        args.msa_input_path,
+        args.len_max,
+        args.locus,
+        species_locus,
+    )
