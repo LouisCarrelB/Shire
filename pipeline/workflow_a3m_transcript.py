@@ -195,14 +195,16 @@ def rewrite_canonical_transcript_in_ases(ases_txt: Path, gene_id: str, transcrip
     transcript_slash = transcript_id.replace("_", "/")
     with open(ases_txt, "r") as handle:
         lines = handle.readlines()
+
+    _keep_header = ("CanonicalPath:", "AlternativePath:", "CAN :", "ALT :")
+
+    header_lines = [l for l in lines if any(l.startswith(p) for p in _keep_header)]
+
     with open(ases_txt, "w") as handle:
-        for line in lines:
-            if line.startswith("CanonicalPathGenes:"):
-                handle.write(f"CanonicalPathGenes: {gene_id}\n")
-            elif line.lower().startswith("transcritid_can"):
-                handle.write(f"transcritID_CAN : {transcript_slash}\n")
-            else:
-                handle.write(line)
+        for l in header_lines:
+            handle.write(l)
+        handle.write(f"\nCanonicalPathGenes: {gene_id}\n")
+        handle.write(f"\ntranscritID_CAN : {transcript_slash}\n")
 
 
 

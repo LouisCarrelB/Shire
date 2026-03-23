@@ -142,6 +142,15 @@ process TRANSCRIPTS {
         --event "${event}" \
         --output_base "\${gene_folder}" \
         --msa-input-only 2>/dev/null || true
+      # Strip ases.txt to minimal format: only path lines + exon lines
+      _ases="\${gene_folder}/\${shire_dir}ases.txt"
+      if [ -f "\${_ases}" ]; then
+        {
+          grep -E "^(CanonicalPath|AlternativePath):" "\${_ases}" 2>/dev/null || true
+          echo
+          grep -E "^(CAN|ALT) :" "\${_ases}" 2>/dev/null || true
+        } > "\${_ases}.tmp" && mv "\${_ases}.tmp" "\${_ases}" || true
+      fi
       find "\${gene_folder}/\${shire_dir}" -mindepth 1 -maxdepth 1 \
         ! -name "MSA_input" ! -name "error.txt" ! -name "ases.txt" \
         -exec rm -rf {} + 2>/dev/null || true
@@ -649,7 +658,7 @@ workflow {
       while (parts.size() < 5) { parts += "" }
       def idx = evCounter.incrementAndGet()
       println String.format("[EVENT %d] %s | %s | %s", idx, parts[0], parts[1], parts[2])
-      tuple(parts[0], parts[1], parts[2], parts[3], parts[4])
+      tuple(parts[0].trim(), parts[1].trim(), parts[2].trim(), parts[3].trim(), parts[4].trim())
     }
 
   // decide upstream channel

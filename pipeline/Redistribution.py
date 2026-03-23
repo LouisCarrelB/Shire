@@ -934,12 +934,12 @@ def filtered_msa(ali, treshold, hmm, output_dir,seed_ali,output_txt,path,evalue_
 
             seq_len = len(seq_no_gap)
             bit_per_res = bit / seq_len if seq_len > 0 else 0
-            rec.description += f" (bit={bit:.2f}, bit/res={bit_per_res:.3f}, e-value={evalue:.2e})"
+            rec.description += f" bit={bit:.2f}, bit/res={bit_per_res:.3f}, e-value={evalue:.2e}"
             if bit_per_res >= treshold and miss_inser == 0:
                 filtered.append(rec)
         else:
             evalue = compute_e_value_for_Ensembl(rec.seq, ali)
-            rec.description += f" (bit=NA, e-value={evalue:.2e})"
+            rec.description += f" bit=NA, e-value={evalue:.2e}"
             if evalue <= evalue_threshold and miss_inser == 0:
                 filtered.append(rec)
 

@@ -370,22 +370,12 @@ def get_alternative_and_compare(
     # ─────────────────────────────────────────────────────────────────────────────
     with open(output_txt, "w") as f:
         f.write(f"CanonicalPath: {canonical_path}\n")
-        f.write(f"AlternativePath: {alternative_path}\n\n")
-
-        if different_canonical or different_alternative:
+        f.write(f"AlternativePath: {alternative_path}\n")
+        f.write("\n")
+        if different_canonical:
             f.write(f"CAN : {'/'.join(different_canonical)}\n")
+        if different_alternative:
             f.write(f"ALT : {'/'.join(different_alternative)}\n")
-        else:
-            f.write("Aucune différence entre les exons.\n")
-
-        f.write("\nGènes exclusifs CanonicalPath: " + '/'.join(exclusive_canonical_genes) + "\n")
-        f.write("Gènes exclusifs AlternativePath: " + '/'.join(exclusive_alternative_genes) + "\n")
-
-        if decisive_canonical_gene and decisive_alternative_gene:
-            f.write(f"\nCanonicalPathGenes: {decisive_canonical_gene}\n")
-            f.write(f"AlternativePathGenes: {decisive_alternative_gene}\n")
-        else:
-            f.write("\nAucun gène sélectionné.\n")
 
     print(f"Comparaison terminée, résultats dans {output_txt}")
 
@@ -393,7 +383,7 @@ def get_alternative_and_compare(
 
 
 
-def find_transcripts_by_paths(path_csv, ases_txt, can_id=None, alt_id=None):
+def find_transcripts_by_paths(path_csv, ases_txt, can_id=None, alt_id=None, event_type=None):
 
     def _norm_tid(value: str) -> str:
         """Normalize transcript IDs (trim + drop version suffix)."""
@@ -437,6 +427,19 @@ def find_transcripts_by_paths(path_csv, ases_txt, can_id=None, alt_id=None):
         ]
 
     df_path = pd.read_csv(path_csv)
+
+    # Track which were explicitly provided by the user
+    provided_can = bool(can_id)
+    provided_alt = bool(alt_id)
+    if provided_can and provided_alt:
+        write_can = write_alt = True
+    elif provided_can:
+        write_can, write_alt = True, False
+    elif provided_alt:
+        write_can, write_alt = False, True
+    else:
+        write_can = True
+        write_alt = (event_type == "mut_exclusive")
 
     if can_id and alt_id:
         can_id = str(can_id).strip()
@@ -485,28 +488,21 @@ def find_transcripts_by_paths(path_csv, ases_txt, can_id=None, alt_id=None):
 
 
     else:
-            # Extraction des informations depuis ases.txt
+            # Extraction des chemins depuis ases.txt
             canonical_path = None
             alternative_path = None
-            canonical_gene = None
-            alternative_gene = None
             with open(ases_txt, 'r') as file:
-                lines = file.readlines()
-            for line in lines:
-                if line.startswith("CanonicalPath:"):
-                    canonical_path = line.split(":")[1].strip()
-                elif line.startswith("AlternativePath:"):
-                    alternative_path = line.split(":")[1].strip()
-                elif line.startswith("CanonicalPathGenes:"):
-                    canonical_gene = line.split(":")[1].strip()
-                elif line.startswith("AlternativePathGenes:"):
-                    alternative_gene = line.split(":")[1].strip()
+                for line in file:
+                    if line.startswith("CanonicalPath:"):
+                        canonical_path = line.split(":")[1].strip()
+                    elif line.startswith("AlternativePath:"):
+                        alternative_path = line.split(":")[1].strip()
 
-            if not canonical_path or not alternative_path or not canonical_gene or not alternative_gene:
-                raise ValueError("Erreur : Impossible d'extraire les chemins ou les gènes du fichier ases.txt.")
+            if not canonical_path or not alternative_path:
+                raise ValueError("Erreur : Impossible d'extraire les chemins depuis le fichier ases.txt.")
             canonical_candidates = df_path[df_path['Path'].str.contains(canonical_path)]
             alternative_candidates = df_path[df_path['Path'].str.contains(alternative_path)]
-            
+
             if canonical_candidates.empty:
                 print("No exact match found for CanonicalPath; selecting a random transcript.")
                 canonical_transcript = df_path.sample(1).iloc[0]
@@ -518,28 +514,43 @@ def find_transcripts_by_paths(path_csv, ases_txt, can_id=None, alt_id=None):
                 alternative_transcript = df_path.sample(1).iloc[0]
             else:
                 alternative_transcript = alternative_candidates.iloc[0]
-            
+
             # Si les deux transcripts choisis sont les mêmes, essayer de sélectionner une alternative différente pour ALT
             if canonical_transcript['TranscriptIDCluster'] == alternative_transcript['TranscriptIDCluster']:
                 print("Canonical and alternative transcripts are identical; trying to select an alternative one.")
                 available_alternative = alternative_candidates[alternative_candidates['TranscriptIDCluster'] != canonical_transcript['TranscriptIDCluster']]
                 if not available_alternative.empty:
                     alternative_transcript = available_alternative.iloc[0]
-            
-            # Extraire les identifiants (ici, on prend directement les valeurs)
+
+            canonical_gene = str(canonical_transcript['GeneID']).strip()
+            alternative_gene = str(alternative_transcript['GeneID']).strip()
             can_id = canonical_transcript['TranscriptIDCluster']
             alt_id = alternative_transcript['TranscriptIDCluster']
 
 
+    # Relire les lignes utiles (path, s-exons) et supprimer uniquement les "Gènes exclusifs"
+    _keep_prefixes = ("CanonicalPath:", "AlternativePath:", "CAN :", "ALT :")
+    _drop_prefixes = ("Gènes exclusifs", "CanonicalPathGenes:", "AlternativePathGenes:",
+                      "transcritID_CAN", "transcritID_ALT", "Aucun", "Event rank:")
     with open(ases_txt, 'r') as file:
-            lines = file.readlines()
-    with open(ases_txt, 'w') as file:
-        # Réécrire le contenu original
-        file.writelines(lines)
+        existing_lines = file.readlines()
+    kept_lines = [l for l in existing_lines
+                  if any(l.startswith(p) for p in _keep_prefixes)
+                  and not any(l.startswith(p) for p in _drop_prefixes)]
 
-        # Ajouter les transcritID_CAN, transcritID_ALT, et les gènes correspondants à la fin du fichier
-        file.write(f"\ntranscritID_CAN : {can_id}\n")
-        file.write(f"transcritID_ALT : {alt_id}\n")
+    with open(ases_txt, 'w', encoding="utf-8") as file:
+        file.writelines(kept_lines)
+        if kept_lines and not kept_lines[-1].endswith("\n\n"):
+            file.write("\n")
+        if write_can and canonical_gene:
+            file.write(f"CanonicalPathGenes: {canonical_gene}\n")
+        if write_alt and alternative_gene:
+            file.write(f"AlternativePathGenes: {alternative_gene}\n")
+        file.write("\n")
+        if write_can and can_id:
+            file.write(f"transcritID_CAN : {can_id}\n")
+        if write_alt and alt_id:
+            file.write(f"transcritID_ALT : {alt_id}\n")
 
     print(f"Les résultats ont été ajoutés et écrits dans {ases_txt}.")
 
@@ -919,6 +930,12 @@ def write_min_ases(
             f.write("AlternativePathGenes: " + join_slash(genes_excl_alt) + "\n")
         if genes_excl_can or genes_excl_alt:
             f.write("\n")
+        if can_exons:
+            f.write("CAN : " + join_slash(can_exons) + "\n")
+        if alt_exons:
+            f.write("ALT : " + join_slash(alt_exons) + "\n")
+        if can_exons or alt_exons:
+            f.write("\n")
         if transcripts_can:
             f.write("transcritID_CAN : " + join_transcripts(transcripts_can) + "\n")
         if transcripts_alt:
@@ -1067,7 +1084,7 @@ def main():
 
     else : 
         get_alternative_and_compare(path_event, output_txt,s_exon_path, args.gene_name, args.event_type, args.event, args.can_sequence , args.alt_sequence, max_consensus_len=max_consensus_len)
-        find_transcripts_by_paths(path_path, output_txt, args.can_id, args.alt_id,)
+        find_transcripts_by_paths(path_path, output_txt, args.can_id, args.alt_id, event_type=args.event_type)
 
 
 

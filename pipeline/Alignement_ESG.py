@@ -549,71 +549,56 @@ def adding_sequences(
             if len(selected_sequence) > 0:
                 percentage_gap_del = (selected_sequence_del.count("-") / len(selected_sequence_del)) * 100
                 if percentage_gap_del <= GAP:
-                    if hmm_profile_seed is not None:
-                        if len(selected_sequence) > 6:
-                            e_val, bit = compute_e_value_with_hmmer(
-                                selected_sequence, hmm_profile_seed, nouveau_repertoire
-                            )
-                            e_val = float(e_val)
-                            e_val_2 = compute_e_value_for_Ensembl(
-                                selected_sequence, sequence_msa_ori
-                            )
-                        else:
-                            e_val = compute_e_value_for_Ensembl(
-                                selected_sequence, sequence_msa_ori
-                            )
-                            e_val_2 = e_val
-                            bit = "None"
-                    else:
-                        e_val = compute_e_value_for_Ensembl(selected_sequence, sequence_msa_ori)
-                        e_val_2 = e_val
-                        bit = "None"
-                    if e_val_2 < 4000 or not "inf":
-                        selected_record = SeqRecord(
-                            selected_sequence,
-                            id=sequence_a3m.id,
-                            description=sequence_a3m.description
-                            + f" Evalue={e_val}"
-                            + f" bit={bit}"
-                            + f" insertions={n_ins}"
-                            + f" miss_inser={n_ins} + Evalue_non_hmm={e_val_2}",
-                        )
-                        selected_record_full = SeqRecord(
-                            selected_sequence_with_gaps,
-                            id=sequence_a3m.id,
-                            description=sequence_a3m.description
-                            + f" Evalue={e_val}"
-                            + f" bit={bit}"
-                            + f" insertions={n_ins}"
-                            + f" miss_inser={n_ins} + Evalue_non_hmm={e_val_2}",
-                        )
-                        sequences_msa.append(selected_record)
-                        sequences_full.append(selected_record_full)
-                    else:
-                        selected_record = SeqRecord(
-                            selected_sequence,
-                            id=sequence_a3m.id,
-                            description=sequence_a3m.description
-                            + f" Evalue={e_val}"
-                            + f" bit={bit}"
-                            + f" insertions={n_ins}"
-                            + f" miss_inser={n_ins} + Evalue_non_hmm={e_val_2}",
-                        )
-                        non_taken.append(selected_record)
+                    selected_record = SeqRecord(
+                        selected_sequence,
+                        id=sequence_a3m.id,
+                        description=sequence_a3m.description
+                        + f" insertions={n_ins}"
+                        + f" miss_inser={n_ins}",
+                    )
+                    selected_record_full = SeqRecord(
+                        selected_sequence_with_gaps,
+                        id=sequence_a3m.id,
+                        description=sequence_a3m.description
+                        + f" insertions={n_ins}"
+                        + f" miss_inser={n_ins}",
+                    )
+                    sequences_msa.append(selected_record)
+                    sequences_full.append(selected_record_full)
                 else:
                     selected_record = SeqRecord(
                         selected_sequence_del,
                         id=sequence_a3m.id,
                         description=sequence_a3m.description
-                        + f" Evalue={0}"
-                        + f" bit={None}"
                         + f" insertions={n_ins}"
-                        + f" miss_inser={n_ins} + Evalue_non_hmm={0}",
+                        + f" miss_inser={n_ins}",
                     )
                     msa_deletion.append(selected_record)
                     non_taken.append(selected_record)
             else:
                 continue
+
+        if hmm_profile_seed is not None:
+            output_dir = os.path.dirname(output_msa) or "."
+            if info_filtr is None:
+                info_filtr = os.path.join(output_dir, "info_filtr.txt")
+            if path_label is None:
+                path_label = output_msa
+            if seed_ali is None:
+                seed_ali = sequences_msa
+            filtered, annotated = filtered_msa(
+                sequences_msa,
+                filter_threshold,
+                hmm_profile_seed,
+                output_dir,
+                seed_ali,
+                info_filtr,
+                path_label,
+            )
+            sequences_msa = annotated
+            filtered_ids = {r.id for r in filtered}
+            non_taken += [r for r in annotated if r.id not in filtered_ids]
+
         SeqIO.write(sequences_msa, output_msa, "fasta")
         SeqIO.write(
             msa_deletion,
@@ -1616,35 +1601,25 @@ def plot_msa_logo_with_gaps(msa_path, output):
         output_dir (str): path de l'image générée.
     """
     alignment = list(AlignIO.read(msa_path, "fasta"))
-    sequences = [str(record.seq) for record in alignment]
-    
-    gap_proportions = calculate_gap_proportion(sequences)
-    
+
     amino_acids = 'ACDEFGHIKLMNPQRSTVWY'
     cmap = plt.cm.get_cmap('tab20', len(amino_acids))
     color_dict = {aa: cmap(i) for i, aa in enumerate(amino_acids)}
-    
+
     msa_df = create_msa_logo_colored(alignment, color_dict)
     if msa_df is None or msa_df.empty:
         print("Aucune donnée valide pour générer le logo.")
         return
 
-    fig, axs = plt.subplots(2, 1, figsize=(12, 10), sharex=True)
-    
-    lm.Logo(msa_df, ax=axs[0], fade_below=0., color_scheme=color_dict)
-    axs[0].set_ylabel("Frequency")
-    axs[0].set_title(f"Sequence Logo\n{os.path.basename(msa_path)}")
-    
-    x_positions = np.arange(len(gap_proportions))
-    axs[1].bar(x_positions, gap_proportions, color='gray', alpha=0.7)
-    axs[1].set_xlabel("Position in Alignment")
-    axs[1].set_ylabel("Gap Proportion")
-    axs[1].set_title("Gap Proportions per Position")
-    
+    fig, ax = plt.subplots(1, 1, figsize=(12, 5))
+
+    lm.Logo(msa_df, ax=ax, fade_below=0., color_scheme=color_dict)
+    ax.set_ylabel("Frequency")
+
     plt.tight_layout()
     plt.savefig(output)
     plt.close()
-    print(f"Logo with gap histogram saved as {output}")
+    print(f"Logo saved as {output}")
 
 
 def compute_group_neighbors(query_exon_paths, exons_id_red, exon_coordinates, min_residues=3):

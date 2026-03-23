@@ -7,8 +7,7 @@
 Shire/
   event_<n>/
     MSA_input/
-      <gene_id>/
-        <transcript_id>/
+      can_(or_alt)/
           msa_annotated.a3m
           profile_a3m_to_query.png
           profile_a3m_to_event.png
@@ -19,6 +18,7 @@ Shire/
         CAN_seed_logo.png
         ALT_seed.fasta
         ALT_seed_logo.png
+        CAN_ALT_aligned_logo.png (if MEX event)
         HMM/
           CAN_seed.hmm
           ALT_seed.hmm (none if skipped exon event)
@@ -27,9 +27,11 @@ Shire/
         CAN_expanded_logo.png
         ALT_expanded.fasta
         ALT_expanded_logo.png
+        CAN_ALT_aligned_logo.png (if MEX event)
         MSA_path_query_/
-          <gene_id>/
-            <transcript_id>/
+          can_(or_alt)/
+              donor.fasta
+              acceptor.fasta
               s_exon_1_expanded.fasta
               s_exon_2_expanded.fasta
               s_exon_3_expanded.fasta
@@ -39,6 +41,7 @@ Shire/
       tree.nwk
       dating.txt
       tree.svg
+      tree.png
       info.txt
   event_<n+1>/
     ... same structure ...
