@@ -18,7 +18,9 @@ params.base_dir       = params.base_dir       ?: projectDir
 params.output_base    = params.output_base    ?: "${launchDir}/shire_results"
 params.msa_input_path = params.msa_input_path ?: null
 params.start_from     = params.start_from     ?: "full"
-params.run_noncritical= (params.run_noncritical == null ? true : params.run_noncritical)
+params.run_noncritical      = (params.run_noncritical == null ? true : params.run_noncritical)
+params.all_path             = false
+params.all_path_and_filter  = false
 
 def event_type = (params.mode == 'c') ? 'cassette' :
                  (params.mode == 'm') ? 'mut_exclusive' : null
@@ -303,7 +305,8 @@ process ALIGN_LABEL {
     "\${shire_dir}" \
     --event_type "${event_type}" \
     --filter_cassette 0.0 \
-    --extand
+    --extand \
+    ${params.all_path_and_filter ? "--all_path_and_filter" : params.all_path ? "--all_path" : ""}
 
   echo "OK" > align_label.done
   """
@@ -629,7 +632,9 @@ process REORGANIZE_OUTPUTS {
   python3 -u "${projectDir}/reorganize_outputs.py" \
     --gene "${gene}" \
     --event "${event}" \
-    --output_base "${params.output_base}"
+    --output_base "${params.output_base}" \
+    --mode "${params.mode}" \
+    ${params.all_path_and_filter || params.all_path ? "--all-path" : ""}
 
   echo "OK" > reorganize.done
   """

@@ -192,51 +192,103 @@ def build_msa_input(event_dir: Path, target_dir: Path, gene_default: str, warnin
             )
 
 
+def _parse_ases_transcripts(
+    event_dir: Path,
+) -> tuple[Optional[str], Optional[str], list, list, list, list]:
+    """Parse ases.txt → (can_transcript_id, alt_transcript_id, can_exons, alt_exons,
+    can_full_path, alt_full_path).
+
+    can_exons/alt_exons: exclusive event s_exons (from "CAN :" / "ALT :" lines).
+    can_full_path/alt_full_path: all s_exons in the path (from "CanonicalPath:" /
+    "AlternativePath:" lines), excluding start/stop sentinels.
+    """
+    ases_txt = event_dir / "ases.txt"
+    if not ases_txt.exists():
+        return None, None, [], [], [], []
+    can_id = alt_id = None
+    can_exons: list = []
+    alt_exons: list = []
+    can_full_path: list = []
+    alt_full_path: list = []
+    for line in ases_txt.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("transcritID_CAN :"):
+            can_id = line.split(":", 1)[1].strip()
+        elif line.startswith("transcritID_ALT :"):
+            alt_id = line.split(":", 1)[1].strip()
+        elif line.startswith("CAN :"):
+            raw = line.split(":", 1)[1].strip()
+            can_exons = [e for e in raw.split("/") if e not in ("start", "stop")]
+        elif line.startswith("ALT :"):
+            raw = line.split(":", 1)[1].strip()
+            alt_exons = [e for e in raw.split("/") if e not in ("start", "stop")]
+        elif line.startswith("CanonicalPath:"):
+            raw = line.split(":", 1)[1].strip()
+            can_full_path = [e for e in raw.split("/") if e not in ("start", "stop")]
+        elif line.startswith("AlternativePath:"):
+            raw = line.split(":", 1)[1].strip()
+            alt_full_path = [e for e in raw.split("/") if e not in ("start", "stop")]
+    return can_id, alt_id, can_exons, alt_exons, can_full_path, alt_full_path
+
+
+def _transcript_dir_label(transcript_id: str) -> str:
+    """Replicate the directory-name logic from Alignement_ESG.py."""
+    tid = transcript_id[:100] if len(transcript_id) > 100 else transcript_id
+    return tid.replace("/", "_")
+
+
 def copy_msa_outputs(
     event_dir: Path,
     target_dir: Path,
     gene_default: str,
     warnings: list[str],
+    all_path: bool = False,
+    mode: str = "c",
 ) -> None:
     align_root = event_dir / "New_alignement"
     source_dir = align_root / "exclusif_paths"
 
     seed_dir = target_dir / "seed"
     hmm_dir = seed_dir / "HMM"
+    seed_msa_path_dir = seed_dir / "MSA_path_query"
     expanded_dir = target_dir / "expanded"
-    # Keep trailing underscore to match docs/vignettes/output_structure.md.
-    msa_path_dir = expanded_dir / "MSA_path_query_"
+    msa_path_dir = expanded_dir / "MSA_path_query"
+    raw_msa_path_dir = msa_path_dir / "raw"
 
     seed_dir.mkdir(parents=True, exist_ok=True)
     hmm_dir.mkdir(parents=True, exist_ok=True)
     expanded_dir.mkdir(parents=True, exist_ok=True)
 
+    can_transcript_id, alt_transcript_id, can_exons, alt_exons, can_full_path, alt_full_path = _parse_ases_transcripts(event_dir)
+    can_label = _transcript_dir_label(can_transcript_id) if can_transcript_id else None
+    alt_label = _transcript_dir_label(alt_transcript_id) if alt_transcript_id else None
+
     if not source_dir.exists():
         warnings.append(f"missing directory: {source_dir}")
     else:
-        used_shared_logo_sources: set[Path] = set()
-
         copy_candidate(source_dir, ["seed_CAN.fasta"], seed_dir / "CAN_seed.fasta", warnings)
         copy_candidate(source_dir, ["seed_ALT.fasta"], seed_dir / "ALT_seed.fasta", warnings)
 
-        copy_side_logo_with_shared_fallback(
+        copy_candidate(
             source_dir,
             ["CAN_seed_logo.png", "can_seed_logo.png", "cassette_seed.png"],
-            ["Combined_plot_of_seed_thoraxe.png"],
             seed_dir / "CAN_seed_logo.png",
-            "CAN_seed_logo.png",
             warnings,
-            used_shared_logo_sources,
         )
-        copy_side_logo_with_shared_fallback(
+        copy_candidate(
             source_dir,
             ["ALT_seed_logo.png", "alt_seed_logo.png"],
-            ["Combined_plot_of_seed_thoraxe.png"],
             seed_dir / "ALT_seed_logo.png",
-            "ALT_seed_logo.png",
             warnings,
-            used_shared_logo_sources,
         )
+
+        # MEX.png: combined CAN+ALT seed plot, only relevant in mutually exclusive mode
+        if mode == "m":
+            copy_candidate(
+                source_dir,
+                ["Combined_plot_of_seed_thoraxe.png"],
+                seed_dir / "MEX.png",
+                warnings,
+            )
 
         copy_candidate(
             source_dir,
@@ -254,28 +306,40 @@ def copy_msa_outputs(
         copy_candidate(source_dir, ["can_ali.fasta"], expanded_dir / "CAN_expanded.fasta", warnings)
         copy_candidate(source_dir, ["alt_ali.fasta"], expanded_dir / "ALT_expanded.fasta", warnings)
 
-        copy_side_logo_with_shared_fallback(
+        # raw full alignments → MSA_path_query/raw/
+        can_raw = first_existing(source_dir, ["can_no_filtered.fasta"])
+        alt_raw = first_existing(source_dir, ["alt_no_filtered.fasta"])
+        if can_raw or alt_raw:
+            raw_msa_path_dir.mkdir(parents=True, exist_ok=True)
+            if can_raw:
+                copy_file(can_raw, raw_msa_path_dir / "CAN_raw.fasta")
+            if alt_raw:
+                copy_file(alt_raw, raw_msa_path_dir / "ALT_raw.fasta")
+
+        copy_candidate(
             source_dir,
             ["CAN_expanded_logo.png", "can_expanded_logo.png", "cassette_full.png"],
-            ["Combined_plot_after_after_a3m_data.png"],
             expanded_dir / "CAN_expanded_logo.png",
-            "CAN_expanded_logo.png",
             warnings,
-            used_shared_logo_sources,
         )
-        copy_side_logo_with_shared_fallback(
+        copy_candidate(
             source_dir,
             ["ALT_expanded_logo.png", "alt_expanded_logo.png"],
-            ["Combined_plot_after_after_a3m_data.png"],
             expanded_dir / "ALT_expanded_logo.png",
-            "ALT_expanded_logo.png",
             warnings,
-            used_shared_logo_sources,
         )
 
     if not align_root.exists():
         warnings.append(f"missing directory: {align_root}")
         return
+
+    # seed/MSA_path_query: donor/acceptor seeds from concatenated_*_after_ali.fasta (always);
+    # event s_exon thoraxe seeds only in all_path mode
+    output_base = event_dir.parent.parent
+    thoraxe_msa_dir = output_base / "thoraxe" / "msa"
+
+    donor_copied = False
+    acceptor_copied = False
 
     copied_s_exons = 0
     for transcript_dir in sorted(align_root.iterdir()):
@@ -286,28 +350,97 @@ def copy_msa_outputs(
         if not source_transcript_dir.exists():
             source_transcript_dir = transcript_dir
 
-        fasta_files = [
+        all_fasta = [
             path
             for path in sorted(source_transcript_dir.glob("msa_s_exon_*.fasta"))
-            if "no_filtered" not in path.name.lower() and "non_taken" not in path.name.lower()
+            if "non_taken" not in path.name.lower()
         ]
 
-        if not fasta_files:
+        if not all_fasta:
             continue
 
-        transcript_component = sanitize_component(transcript_dir.name, transcript_dir.name)
-        destination_transcript_dir = (
-            msa_path_dir / sanitize_component(gene_default, gene_default) / transcript_component
-        )
-        destination_transcript_dir.mkdir(parents=True, exist_ok=True)
+        dirname = transcript_dir.name
+        if can_label and dirname == can_label:
+            subdir = "can"
+        elif alt_label and dirname == alt_label:
+            subdir = "alt"
+        else:
+            subdir = sanitize_component(dirname, dirname)
 
-        for src in fasta_files:
-            base_name = src.stem
+        # seed/MSA_path_query: donor/acceptor from concatenated_*_after_ali.fasta (first found)
+        if not donor_copied:
+            donor_src = transcript_dir / "concatenated_donor_after_ali.fasta"
+            if donor_src.exists():
+                seed_msa_path_dir.mkdir(parents=True, exist_ok=True)
+                copy_file(donor_src, seed_msa_path_dir / "donor.fasta")
+                donor_copied = True
+        if not acceptor_copied:
+            acceptor_src = transcript_dir / "concatenated_acceptor_after_ali.fasta"
+            if acceptor_src.exists():
+                seed_msa_path_dir.mkdir(parents=True, exist_ok=True)
+                copy_file(acceptor_src, seed_msa_path_dir / "acceptor.fasta")
+                acceptor_copied = True
+
+        # expanded/MSA_path_query: donor + acceptor always; other s_exons only in all_path mode
+        filtered_fasta = [p for p in all_fasta if "no_filtered" not in p.name.lower()]
+        donor_acceptor = [p for p in filtered_fasta if p.stem in ("msa_s_exon_donor", "msa_s_exon_acceptor")]
+        other_s_exons = [p for p in filtered_fasta if p.stem not in ("msa_s_exon_donor", "msa_s_exon_acceptor")] if all_path else []
+        to_copy = donor_acceptor + other_s_exons
+        if to_copy:
+            dest_expanded = msa_path_dir / subdir
+            dest_expanded.mkdir(parents=True, exist_ok=True)
+            for src in to_copy:
+                base_name = src.stem
+                if base_name.startswith("msa_"):
+                    base_name = base_name[4:]
+                copy_file(src, dest_expanded / f"{base_name}_expanded.fasta")
+                copied_s_exons += 1
+
+        # MSA_path_query/raw/: _no_filtered files + donor + acceptor (only in all_path mode)
+        if all_path:
+            raw_fasta = [
+                p for p in all_fasta
+                if "no_filtered" in p.name.lower()
+                or p.stem in ("msa_s_exon_donor", "msa_s_exon_acceptor")
+            ]
+            if raw_fasta:
+                dest_raw = raw_msa_path_dir / subdir
+                dest_raw.mkdir(parents=True, exist_ok=True)
+                for src in raw_fasta:
+                    base_name = src.stem
+                    if base_name.startswith("msa_"):
+                        base_name = base_name[4:]
+                    base_name = base_name.replace("_no_filtered", "")
+                    copy_file(src, dest_raw / f"{base_name}.fasta")
+
+        # seed/HMM: donor, acceptor, and per-s-exon HMMs from transcript dir root
+        for hmm_src, hmm_dest in [
+            (transcript_dir / "hmm_donor.hmm", hmm_dir / "donor.hmm"),
+            (transcript_dir / "hmm_acceptor.hmm", hmm_dir / "acceptor.hmm"),
+        ]:
+            if hmm_src.exists():
+                copy_file(hmm_src, hmm_dest)
+        for hmm_src in sorted(transcript_dir.glob("msa_s_exon_*.hmm")):
+            base_name = hmm_src.stem
             if base_name.startswith("msa_"):
                 base_name = base_name[4:]
-            dest_name = f"{base_name}_expanded.fasta"
-            copy_file(src, destination_transcript_dir / dest_name)
-            copied_s_exons += 1
+            copy_file(hmm_src, hmm_dir / f"{base_name}.hmm")
+
+    if not donor_copied:
+        warnings.append(f"concatenated_donor_after_ali.fasta not found in any transcript dir under {align_root}")
+    if not acceptor_copied:
+        warnings.append(f"concatenated_acceptor_after_ali.fasta not found in any transcript dir under {align_root}")
+
+    if all_path and thoraxe_msa_dir.exists():
+        for path_type, exon_list in [("can", can_exons), ("alt", alt_exons)]:
+            if not exon_list:
+                continue
+            dest = seed_msa_path_dir / path_type
+            dest.mkdir(parents=True, exist_ok=True)
+            for exon_id in exon_list:
+                src = thoraxe_msa_dir / f"msa_s_exon_{exon_id}.fasta"
+                if src.exists():
+                    copy_file(src, dest / f"s_exon_{exon_id}.fasta")
 
     if copied_s_exons == 0:
         warnings.append(f"no s-exon expanded files copied from {align_root}")
@@ -394,7 +527,7 @@ def build_phylogeny(event_dir: Path, target_dir: Path, warnings: list[str]) -> N
     (target_dir / "info.txt").write_text("\n".join(info_lines) + "\n", encoding="utf-8")
 
 
-def reorganize_outputs(output_base: Path, gene: str, event: str) -> list[str]:
+def reorganize_outputs(output_base: Path, gene: str, event: str, all_path: bool = False, mode: str = "c") -> list[str]:
     warnings: list[str] = []
 
     event_dir = output_base / "Shire" / event
@@ -415,7 +548,7 @@ def reorganize_outputs(output_base: Path, gene: str, event: str) -> list[str]:
     ensure_clean_dir(phylogeny_target)
 
     build_msa_input(event_dir, msa_input_target, gene, warnings)
-    copy_msa_outputs(event_dir, msa_output_target, gene, warnings)
+    copy_msa_outputs(event_dir, msa_output_target, gene, warnings, all_path=all_path, mode=mode)
     build_phylogeny(event_dir, phylogeny_target, warnings)
 
     keep = {msa_input_target, msa_output_target, phylogeny_target, event_dir / "ases.txt"}
@@ -452,6 +585,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Only build MSA_input/ from msas_input/ (used on error recovery).",
     )
+    parser.add_argument(
+        "--all-path",
+        action="store_true",
+        help="Pipeline was run with --all_path or --all_path_and_filter: copy s_exon MSAs to MSA_path_query.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["c", "m"],
+        default="c",
+        help="Event mode: c=cassette, m=mutually exclusive. In mode m, Combined_plot_of_seed_thoraxe.png is copied as MEX.png.",
+    )
     return parser.parse_args()
 
 
@@ -472,7 +616,7 @@ def main() -> int:
         return 0
 
     try:
-        warnings = reorganize_outputs(args.output_base, args.gene, args.event)
+        warnings = reorganize_outputs(args.output_base, args.gene, args.event, all_path=args.all_path, mode=args.mode)
     except FileNotFoundError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2

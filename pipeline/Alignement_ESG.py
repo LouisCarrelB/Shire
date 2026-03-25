@@ -1891,22 +1891,33 @@ if __name__ == "__main__":
     parser.add_argument("--filtr_gap_threshold", type=float, default=0.9,
                         help="Seuil (0-1) du pourcentage de gaps pour --filtr (défaut 0.9).")
     parser.add_argument("--extand",help="Extand the event region with neighbor exons", action="store_true")
+    parser.add_argument("--all_path", action="store_true",
+                        help="Align all s-exons along the canonical path (not just event + neighbors)")
+    parser.add_argument("--all_path_and_filter", action="store_true",
+                        help="Align all s-exons along the canonical path AND apply HMM filtering on each (implies --all_path)")
 
     args = parser.parse_args()
-    
+
     gene_name = args.gene_name
-    query_transcrit_id = args.transcrit_id       
+    query_transcrit_id = args.transcrit_id
     a3m_fichier = args.a3m_path
     gene_id_query = args.gene_id_query
     output_base = args.output_dir
     shire_dir = args.shire_dir
-    filter_all = False
     event_type = args.event_type
     realign_concat = True # to realign the SEED
     filter_concat = True # to filter the SEED
-    filter_gap_threshold = 0.80 # filter sequences with more than 80% gaps in the SEED
+    filter_gap_threshold = 0.90 # filter sequences with more than 90% gaps in the SEED
     extand = args.extand # to extand the event region with neighbor exons
-    all_protein_path = False # to align all protein sequences with all exons
+    if args.all_path_and_filter:
+        all_protein_path = True
+        filter_all = True
+    elif args.all_path:
+        all_protein_path = True
+        filter_all = False
+    else:
+        all_protein_path = False
+        filter_all = False
     GAP = 60 # gap threshold for filtering alignement 
     IDENTITY = 10e-2 # e_value threshold for filtering alignement
 
