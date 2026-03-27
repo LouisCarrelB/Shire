@@ -6,7 +6,7 @@ nextflow.enable.dsl = 2
     --start_from full|transcripts|align|dates
       - full / transcripts : TRANSCRIPTS -> (CF via Nextflow si !msa_input_path) -> ALIGN -> (REDISTRIB si mut_exclusive) -> (ANNOTATE_A3M + MSA_ENTROPY si run_noncritical) -> dates
       - align              : saute TRANSCRIPTS, fait juste checks dossier event -> ALIGN -> ...
-      - dates              : saute tout, vérifie juste que les fichiers nécessaires existent -> DATE_THORAXE + DATE_A3M
+      - dates              : saute tout, vérifie juste que les fichiers nécessaires existent -> DATE_A3M
 
     --run_noncritical true|false  (default true)
 */
@@ -304,7 +304,9 @@ process ALIGN_LABEL {
     "\${output_base_for_gene}" \
     "\${shire_dir}" \
     --event_type "${event_type}" \
-    --filter_cassette 0.0 \
+    --filter_evalue ${params.filter_evalue} \
+    ${params.filter_bit     != null ? "--filter_bit "     + params.filter_bit     : ""} \
+    ${params.filter_bit_res != null ? "--filter_bit_res " + params.filter_bit_res : ""} \
     --extand \
     ${params.all_path_and_filter ? "--all_path_and_filter" : params.all_path ? "--all_path" : ""}
 
@@ -386,7 +388,9 @@ process REDISTRIB {
   python3 -u "${projectDir}/Prepare_redistribution.py" "${gene}" "${params.base_dir}" "\${output_base_for_gene}" "\${shire_dir}"
 
   python3 -u "${projectDir}/Redistribution.py" "${gene}" "${params.base_dir}" "\${output_base_for_gene}" "\${shire_dir}" \
-    --treshold_filtration 1.3 \
+    --filter_evalue ${params.filter_evalue} \
+    ${params.filter_bit     != null ? "--filter_bit "     + params.filter_bit     : ""} \
+    ${params.filter_bit_res != null ? "--filter_bit_res " + params.filter_bit_res : ""} \
     --treshold_softmax 0.7 \
     --ali_can "\${alignment_dir}/can_ali.fasta" \
     --ali_alt "\${alignment_dir}/alt_ali.fasta"
@@ -513,59 +517,13 @@ process MSA_ENTROPY {
 }
 
 /* ---------------------------
- * 8) DATE_THORAXE
- * --------------------------- */
-process DATE_THORAXE {
-  tag { "${gene}/${event}" }
-  errorStrategy 'ignore'
-  cpus 1
-  memory '8 GB'
-  time '24h'
-
-  input:
-    tuple val(gene), val(event)
-
-  output:
-    tuple val(gene), val(event), path("date_thoraxe.done")
-
-  script:
-  """
-  set -euo pipefail
-
-  shire_dir="Shire/${event}/"
-  if [ "\$(basename "${params.output_base}")" != "${gene}" ] || [ ! -d "${params.output_base}/thoraxe" ]; then
-    echo "[ERROR] --output_base must be the '${gene}' folder containing thoraxe/ (got: ${params.output_base})" >&2
-    exit 1
-  fi
-  gene_folder="${params.output_base}"
-  alignment_dir="\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/"
-  thoraxe_date_dir="\${gene_folder}/\${shire_dir}/date_thoraxe/"
-  thoraxe_table="\${gene_folder}/thoraxe/s_exon_table.csv"
-
-  mkdir -p "\${thoraxe_date_dir}"
-
-  if [ -f "\${alignment_dir}/seed_ALT.fasta" ] && [ -f "\${alignment_dir}/seed_CAN.fasta" ] && [ -f "\${thoraxe_table}" ]; then
-    python3 -u "${projectDir}/date_by_two_msa.py" "\${thoraxe_date_dir}" \
-      "\${alignment_dir}/seed_ALT.fasta" \
-      "\${alignment_dir}/seed_CAN.fasta" \
-      "\${thoraxe_table}" \
-      || echo "[WARN] date_by_two_msa (ThorAxe) failed for ${gene}/${event}"
-  else
-    echo "[WARN] ThorAxe dating skipped (missing seed_* or table)."
-  fi
-
-  echo "OK" > date_thoraxe.done
-  """
-}
-
-/* ---------------------------
- * 9) DATE_A3M
+ * 8) DATE_A3M
  * --------------------------- */
 process DATE_A3M {
   tag { "${gene}/${event}" }
   errorStrategy 'ignore'
   cpus 1
-  memory '8 GB'
+  memory '24 GB'
   time '24h'
 
   input:
@@ -615,7 +573,7 @@ process REORGANIZE_OUTPUTS {
   time '6h'
 
   input:
-    tuple val(gene), val(event), path(thoraxe_done), path(a3m_done)
+    tuple val(gene), val(event), path(a3m_done)
 
   output:
     tuple val(gene), val(event), path("reorganize.done")
@@ -747,15 +705,8 @@ workflow {
 
   def gene_event_ch = post_noncritical_ch.map { gene, event, locus, can_id, alt_id, done -> tuple(gene, event) }
 
-  // dates always
-  def date_thoraxe_ch = DATE_THORAXE(gene_event_ch)
+  // dates
   def date_a3m_ch = DATE_A3M(gene_event_ch)
 
-  def post_dates_ch = date_thoraxe_ch
-    .join(date_a3m_ch, by: [0, 1])
-    .map { gene, event, thoraxe_done, a3m_done ->
-      tuple(gene, event, thoraxe_done, a3m_done)
-    }
-
-  REORGANIZE_OUTPUTS(post_dates_ch)
+  REORGANIZE_OUTPUTS(date_a3m_ch)
 }

@@ -902,8 +902,8 @@ def clamp_position(pos: int, max_protein_len: int) -> int:
                     return max(1, pos)
 
 
-def process_transcript(query_gene_id, GAP, IDENTITY,inter_path, msa_directory, path_table_path, nouveau_repertoire, 
-                       query_transcrit_id,s_exon_table_path,a3m_fichier,exons_id_red,path_type,filter_all,nouveau_repertoire_msa_red,event_type,filter_cassette,epsilon, extand , all_protein_path,cut_extand,min_residues_for_neighbor):
+def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, path_table_path, nouveau_repertoire,
+                       query_transcrit_id, s_exon_table_path, a3m_fichier, exons_id_red, path_type, filter_all, nouveau_repertoire_msa_red, event_type, filter_evalue, epsilon, extand, all_protein_path, cut_extand, min_residues_for_neighbor, filter_bit=None, filter_bit_res=None):
     ''' Process the transcript to get the exon coordinates and the sequences of the exons '''
 
     info_filtr = os.path.join(nouveau_repertoire, "info_filtr.txt")
@@ -1008,7 +1008,7 @@ def process_transcript(query_gene_id, GAP, IDENTITY,inter_path, msa_directory, p
         exon_start_init = clamp_position(exon_coordinates_transcript[exon_id]['start'], max_protein_len)
         exon_end_init = clamp_position(exon_coordinates_transcript[exon_id]['end'], max_protein_len)
         sequences_msa = list(SeqIO.parse(msa_ori, "fasta")) 
-        if filter_all is not None:
+        if filter_all:
             big_msa = os.path.join(exons_msa_dir,f"msa_s_exon_{exon_id}_no_filtered.fasta")
         else :
             big_msa = os.path.join(exons_msa_dir,f"msa_s_exon_{exon_id}.fasta")   
@@ -1041,7 +1041,7 @@ def process_transcript(query_gene_id, GAP, IDENTITY,inter_path, msa_directory, p
             # Créer le profile HMM qui servira dans l'alignement des événements et aussi à choisir une séquence de comparaison 
             if path_type == "CAN" : 
                 print("generate profil CAN")
-                generate_hmmer(output_fasta, os.path.join(nouveau_repertoire_msa_red, "can_event.hmm"))
+                generate_hmmer(output_fasta, os.path.join(nouveau_repertoire_msa_red, "can_seed_hmmer.hmm"))
                 # write can_seed_V1.fasta in nouveau_repertoire_msa_red
                 
                 #get MSAs sequences 
@@ -1052,7 +1052,7 @@ def process_transcript(query_gene_id, GAP, IDENTITY,inter_path, msa_directory, p
             
             else :
                 print("generate profil ALT")
-                generate_hmmer(output_fasta, os.path.join(nouveau_repertoire_msa_red, "alt_event.hmm")) 
+                generate_hmmer(output_fasta, os.path.join(nouveau_repertoire_msa_red, "alt_seed_hmmer.hmm"))
                 # write alt_seed_V1.fasta in nouveau_repertoire_msa_red
                 alt_seed_V1 = list(SeqIO.parse(output_fasta, "fasta"))
                 out_path = os.path.join(nouveau_repertoire_msa_red, "alt_seed_V1.fasta")
@@ -1145,7 +1145,7 @@ def process_transcript(query_gene_id, GAP, IDENTITY,inter_path, msa_directory, p
                 big_msa_event,
                 nbr_seq,
                 query_gene_id,
-                concatenated_hmm_hmmer,
+                # No hmm_profile_seed here: annotation done once at filtered_msa() call below
                 cassette=True,
                 exon_start_not_extand=exon_start_init_not_extand,
                 exon_end_not_extand=exon_end_final_not_extand,
@@ -1159,14 +1159,14 @@ def process_transcript(query_gene_id, GAP, IDENTITY,inter_path, msa_directory, p
                 f.write(f"Start: {exon_start_init}\n")
                 f.write(f"End: {exon_end_final}\n")
 
-            hmm_profile_seed = os.path.join(nouveau_repertoire,"msa_s_exon_EVENT.hmm")
+            hmm_profile_seed = os.path.join(nouveau_repertoire_msa_red, "can_seed_hmmer.hmm")
             ali2 = list(SeqIO.parse(output_fasta, "fasta"))
-            generate_hmmer(output_fasta,hmm_profile_seed)
+            generate_hmmer(output_fasta, hmm_profile_seed)
             big_msa_filtered = os.path.join(nouveau_repertoire,"msa_s_exon_EVENT.fasta")
             msa = list(SeqIO.parse(big_msa_event, "fasta"))
           
             #Clean filtration but maybe to remove 
-            filter_msa, no_filtered_msa = filtered_msa(msa, filter_cassette, hmm_profile_seed,nouveau_repertoire,output_fasta,info_filtr,"cassette")
+            filter_msa, no_filtered_msa = filtered_msa(msa, filter_evalue, hmm_profile_seed, nouveau_repertoire, output_fasta, info_filtr, "cassette", bit_threshold=filter_bit, bit_res_threshold=filter_bit_res)
             AlignIO.write(MultipleSeqAlignment(filter_msa), big_msa_filtered, "fasta")
             AlignIO.write(MultipleSeqAlignment(no_filtered_msa), os.path.join(nouveau_repertoire, "msa_s_exon_cassette_no_filtered.fasta"), "fasta")
 
@@ -1883,7 +1883,9 @@ if __name__ == "__main__":
     parser.add_argument("shire_dir", help="Répertoire de shire")
     parser.add_argument("--f", type=float, help="Seuil de filtrage pour les exons", default=None)
     parser.add_argument("--event_type",help="type of splicing event : cassette, mut_exclusive ", default = None)
-    parser.add_argument("--filter_cassette", type = float, help="Filter cassette event")
+    parser.add_argument("--filter_evalue", type=float, default=None, help="E-value threshold for HMM filtering of cassette MSA. None = disabled.")
+    parser.add_argument("--filter_bit", type=float, default=None, help="Min bit-score to keep (optional, AND with filter_evalue).")
+    parser.add_argument("--filter_bit_res", type=float, default=None, help="Min bit/residue to keep (optional, AND with filter_evalue).")
     parser.add_argument("--ali", action="store_true",
                         help="Réaligner le MSA concaténé pour minimiser les gaps.")
     parser.add_argument("--filtr", action="store_true",
@@ -1928,8 +1930,10 @@ if __name__ == "__main__":
     epsilon = 0 # parameter for move artficially the border of a exons for analyses 
 
 
-    filter_cassette = args.filter_cassette
-    
+    filter_evalue = args.filter_evalue
+    filter_bit = args.filter_bit
+    filter_bit_res = args.filter_bit_res
+
     PREFIXES_SEED = (
     "ENS", "Wb", "Wb", "Fb", "G0", "Mg", "Pa",
     "YD", "YE", "YG", "YJ", "YM"
@@ -1966,8 +1970,8 @@ if __name__ == "__main__":
     ID_exon, exon_coordinates_transcript,exons_id_red = process_transcript(gene_id_query, GAP, IDENTITY, inter_path, msa_directory, 
                                                            path_table_path, 
                                                     nouveau_repertoire, query_transcrit_id,s_exon_table_path,
-                                                    a3m_fichier,exons_id_red,path_type,filter_all,nouveau_repertoire_msa_red,event_type,filter_cassette,epsilon, 
-                                                    extand, all_protein_path,cut_extand,min_residues_for_neighbor)
+                                                    a3m_fichier,exons_id_red,path_type,filter_all,nouveau_repertoire_msa_red,event_type,filter_evalue,epsilon,
+                                                    extand, all_protein_path,cut_extand,min_residues_for_neighbor, filter_bit=filter_bit, filter_bit_res=filter_bit_res)
          
     output_fasta = create_concatenated_fasta(nouveau_repertoire, path_type, exons_id_red, nouveau_repertoire_msa_red)
     print("creation table presence exons")

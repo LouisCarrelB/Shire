@@ -1489,22 +1489,49 @@ def main():
         run_PastML(final_nwk, output_tsv_path, output_folder)
             #Detect emergence node and plot tree
         emergence_node = detect_ancestral_and_emergence(tree_file, ott_to_csv,os.path.join(output_folder, "date.txt"))
+        png_path = os.path.join(output_folder, "annotated_tree.png")
+        svg_path = os.path.join(output_folder, "annotated_tree.svg")
+        png_ok = False
         try:
             render_annotated_tree(
                 tree_file,
-                os.path.join(output_folder, "annotated_tree.png"),
+                png_path,
                 emergence_node_names=[emergence_node] if emergence_node else None
             )
+            png_ok = True
         except Exception as e:
             print(f"[WARN] PNG render failed: {e}")
-        try:
-            render_annotated_tree(
-                tree_file,
-                os.path.join(output_folder, "annotated_tree.svg"),
-                emergence_node_names=[emergence_node] if emergence_node else None
-            )
-        except Exception as e:
-            print(f"[WARN] SVG render failed: {e}")
+        # Build SVG by embedding PNG as base64 — guarantees identical appearance, no PIL needed
+        if png_ok:
+            try:
+                import base64
+                import struct
+                with open(png_path, "rb") as fh:
+                    raw = fh.read()
+                # PNG IHDR: bytes 16-20 = width, 20-24 = height (big-endian uint32)
+                w = struct.unpack(">I", raw[16:20])[0]
+                h = struct.unpack(">I", raw[20:24])[0]
+                b64 = base64.b64encode(raw).decode()
+                svg_content = (
+                    f'<svg xmlns="http://www.w3.org/2000/svg" '
+                    f'width="{w}" height="{h}">\n'
+                    f'  <image href="data:image/png;base64,{b64}" '
+                    f'width="{w}" height="{h}"/>\n'
+                    f'</svg>\n'
+                )
+                with open(svg_path, "w") as fh:
+                    fh.write(svg_content)
+            except Exception as e:
+                print(f"[WARN] SVG from PNG failed: {e}")
+        else:
+            try:
+                render_annotated_tree(
+                    tree_file,
+                    svg_path,
+                    emergence_node_names=[emergence_node] if emergence_node else None
+                )
+            except Exception as e:
+                print(f"[WARN] SVG render failed: {e}")
 
     
    

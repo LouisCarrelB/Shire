@@ -808,22 +808,26 @@ def consensus_from_msa(msa, fmt="fasta"):
 
     return "".join(consensus)
 
-def filtered_msa(ali, treshold, hmm, output_dir,seed_ali,output_txt,path,evalue_threshold=1e-5):
+def filtered_msa(ali, evalue_threshold, hmm, output_dir, seed_ali, output_txt, path,
+                 bit_threshold=None, bit_res_threshold=None):
     """
-    Annote toutes les séquences avec leur bitscore et bit/res, filtre selon un seuil donné.
-    Renvoie les séquences filtrées et toutes les séquences annotées (non filtrées).
+    Annote toutes les séquences avec bit-score, bit/res et e-value HMM.
+    Filtre selon les seuils fournis (tous optionnels, combinés en AND).
 
     Args:
         ali (list of SeqRecord): Alignement.
-        treshold (float): Seuil de bit/residu.
+        evalue_threshold (float): Seuil e-value (None = désactivé).
         hmm (str): Fichier HMM.
-        evalue_threshold (float): Seuil e-value utilisé en fallback.
+        bit_threshold (float): Seuil bit-score min (None = désactivé).
+        bit_res_threshold (float): Seuil bit/res min (None = désactivé).
 
     Returns:
         tuple: (filtered, no_filtered)
             - filtered: Liste de SeqRecord ayant passé le filtre
             - no_filtered: MSA complet avec descriptions annotées
     """
+    if evalue_threshold is None:
+        evalue_threshold = float('inf')
     filtered = []
     annotated = []
     print(f"[DEBUG filtered_msa] path={path} nseq={len(ali)} nseed={len(seed_ali)} hmm={hmm}")
@@ -842,24 +846,20 @@ def filtered_msa(ali, treshold, hmm, output_dir,seed_ali,output_txt,path,evalue_
                 evalue = float('inf')
             else :
                 evalue = compute_e_value_for_Ensembl(rec.seq, ali)
-            rec.description += f" (bit=NA, e-value={evalue:.2e})"
+            rec.description += f" (e-value={evalue:.2e})"
             annotated.append(rec)
             if evalue <= evalue_threshold:
                 filtered.append(rec)
         return filtered, annotated
 
     # Score consensus
-    evalue_cons, bit_cons = compute_e_value_with_hmmer(consensus_seed, hmm,output_dir)
-
-    bit_cons = float(bit_cons)
-
-    bit_per_res_cons = bit_cons / clean_len
+    evalue_cons, bit_cons = compute_e_value_with_hmmer(consensus_seed, hmm, output_dir)
+    evalue_cons = float(evalue_cons)
 
     print(f"Consensus Seed: {consensus_seed}")
     print(f"Consensus Full: {consensus}")
     print(f"Length (no gaps): {clean_len}")
-    print(f"Bit score (consensus): {bit_cons:.2f}")
-    print(f"Bit per residue (consensus): {bit_per_res_cons:.3f}\n")
+    print(f"E-value (consensus): {evalue_cons:.2e}")
     print(f"Relent: {relent}, p_relE: {p_relE}")
 
     #write info file
@@ -868,8 +868,7 @@ def filtered_msa(ali, treshold, hmm, output_dir,seed_ali,output_txt,path,evalue_
         f.write(f"Consensus Seed: {consensus_seed}\n")
         f.write(f"Consensus Full: {consensus}\n")
         f.write(f"Length (no gaps): {clean_len}\n")
-        f.write(f"Bit score (consensus): {bit_cons:.2f}\n")
-        f.write(f"Bit per residue (consensus): {bit_per_res_cons:.3f}\n")
+        f.write(f"E-value (consensus): {evalue_cons:.2e}\n")
         f.write(f"Relent: {relent}, p_relE: {p_relE}\n")
     
 
@@ -916,31 +915,26 @@ def filtered_msa(ali, treshold, hmm, output_dir,seed_ali,output_txt,path,evalue_
         bit = float(bit) if bit != "inf" else None
 
         if bit is not None:
-            # len sequence de rec
-            try:
-                seq_no_gap = rec.seq.replace('-', '')
-            except Exception as exc:
-                # Debug info for Biopython Seq objects that do not expose str-like replace()
-                print(
-                    f"[DEBUG filtered_msa] seq.replace failed "
-                    f"idx={idx} id={rec.id!r} type={type(rec.seq)} "
-                    f"len={len(rec.seq)} error={exc!r}"
-                )
-                seq_no_gap = str(rec.seq).replace('-', '')
-                print(
-                    f"[DEBUG filtered_msa] fallback to str(seq) "
-                    f"idx={idx} id={rec.id!r} len_no_gap={len(seq_no_gap)}"
-                )
-
-            seq_len = len(seq_no_gap)
-            bit_per_res = bit / seq_len if seq_len > 0 else 0
+            seq_no_gap = str(rec.seq).replace('-', '')
+            seq_len = len(seq_no_gap) if seq_no_gap else 1
+            bit_per_res = bit / seq_len
             rec.description += f" bit={bit:.2f}, bit/res={bit_per_res:.3f}, e-value={evalue:.2e}"
-            if bit_per_res >= treshold and miss_inser == 0:
+            passes = miss_inser == 0
+            if evalue_threshold is not None and evalue > evalue_threshold:
+                passes = False
+            if bit_threshold is not None and bit < bit_threshold:
+                passes = False
+            if bit_res_threshold is not None and bit_per_res < bit_res_threshold:
+                passes = False
+            if passes:
                 filtered.append(rec)
         else:
             evalue = compute_e_value_for_Ensembl(rec.seq, ali)
             rec.description += f" bit=NA, e-value={evalue:.2e}"
-            if evalue <= evalue_threshold and miss_inser == 0:
+            passes = miss_inser == 0
+            if evalue_threshold is not None and evalue > evalue_threshold:
+                passes = False
+            if passes:
                 filtered.append(rec)
 
         annotated.append(rec)
@@ -956,7 +950,9 @@ if __name__ == "__main__":
         parser.add_argument("base_dir", type=str, help="Répertoire de base contenant les scripts.")
         parser.add_argument("output_dir", type=str, help="Répertoire de sortie pour les gènes.")
         parser.add_argument("shire_dir", type=str, help="Répertoire de sortie pour les résultats.")
-        parser.add_argument("--treshold_filtration", type=float, default=20, help="Seuil de filtration pour la redistribution.")
+        parser.add_argument("--filter_evalue",   type=float, default=1e-2, help="E-value threshold for HMM filtering.")
+        parser.add_argument("--filter_bit",      type=float, default=None, help="Min bit-score to keep (optional).")
+        parser.add_argument("--filter_bit_res",  type=float, default=None, help="Min bit/residue to keep (optional).")
         parser.add_argument("--treshold_softmax", type=float, default=0.7, help="Seuil de softmax pour la redistribution.")
         parser.add_argument("--ali_can", type=str, default="can_ali.fasta", help="Nom du fichier de sortie pour l'alignement CAN.")
         parser.add_argument("--ali_alt", type=str, default="alt_ali.fasta", help="Nom du fichier de sortie pour l'alignement ALT.")
@@ -984,7 +980,9 @@ if __name__ == "__main__":
         seed_unified_aligned = os.path.join(base_path, "seed_unified_aligned.fasta")
         seed_unified_aligned_hmm = os.path.join(base_path, "seed_unified_aligned.hmm")
 
-        treshold = args.treshold_filtration
+        filter_evalue   = args.filter_evalue
+        filter_bit      = args.filter_bit
+        filter_bit_res  = args.filter_bit_res
 
         #output 
 
@@ -1035,8 +1033,8 @@ if __name__ == "__main__":
             
 
 
-            filterded_can = filtered_msa(can,treshold,can_hmm,base_path,seed_can,info_filtr,"can")
-            filterded_alt = filtered_msa(alt,treshold,alt_hmm,base_path,seed_alt,info_filtr,"alt")
+            filterded_can = filtered_msa(can, filter_evalue, can_hmm, base_path, seed_can, info_filtr, "can", bit_threshold=filter_bit, bit_res_threshold=filter_bit_res)
+            filterded_alt = filtered_msa(alt, filter_evalue, alt_hmm, base_path, seed_alt, info_filtr, "alt", bit_threshold=filter_bit, bit_res_threshold=filter_bit_res)
 
 
 
@@ -1069,9 +1067,9 @@ if __name__ == "__main__":
                 # Filtered sequences
 
                 print("filter can")
-                filterded_can,no_filter_can = filtered_msa(new_can, treshold, can_hmm,base_path,seed_can,info_filtr,"can")
+                filterded_can,no_filter_can = filtered_msa(new_can, filter_evalue, can_hmm, base_path, seed_can, info_filtr, "can", bit_threshold=filter_bit, bit_res_threshold=filter_bit_res)
                 print("filter alt")
-                filterded_alt,no_filter_alt = filtered_msa(new_alt, treshold, alt_hmm,base_path,seed_alt,info_filtr,"alt")
+                filterded_alt,no_filter_alt = filtered_msa(new_alt, filter_evalue, alt_hmm, base_path, seed_alt, info_filtr, "alt", bit_threshold=filter_bit, bit_res_threshold=filter_bit_res)
 
                 AlignIO.write(MultipleSeqAlignment(no_filter_can), ali_can_no_filtered, "fasta")
                 AlignIO.write(MultipleSeqAlignment(no_filter_alt), ali_alt_no_filtered, "fasta")

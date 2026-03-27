@@ -306,7 +306,7 @@ def copy_msa_outputs(
         copy_candidate(source_dir, ["can_ali.fasta"], expanded_dir / "CAN_expanded.fasta", warnings)
         copy_candidate(source_dir, ["alt_ali.fasta"], expanded_dir / "ALT_expanded.fasta", warnings)
 
-        # raw full alignments → MSA_path_query/raw/
+        # raw full alignments → expanded/MSA_path_query/raw/
         can_raw = first_existing(source_dir, ["can_no_filtered.fasta"])
         alt_raw = first_existing(source_dir, ["alt_no_filtered.fasta"])
         if can_raw or alt_raw:
@@ -367,18 +367,20 @@ def copy_msa_outputs(
         else:
             subdir = sanitize_component(dirname, dirname)
 
-        # seed/MSA_path_query: donor/acceptor from concatenated_*_after_ali.fasta (first found)
+        # seed/MSA_path_query/can/: donor/acceptor from concatenated_*_after_ali.fasta (first found)
         if not donor_copied:
             donor_src = transcript_dir / "concatenated_donor_after_ali.fasta"
             if donor_src.exists():
-                seed_msa_path_dir.mkdir(parents=True, exist_ok=True)
-                copy_file(donor_src, seed_msa_path_dir / "donor.fasta")
+                donor_dest_dir = seed_msa_path_dir / "can"
+                donor_dest_dir.mkdir(parents=True, exist_ok=True)
+                copy_file(donor_src, donor_dest_dir / "donor.fasta")
                 donor_copied = True
         if not acceptor_copied:
             acceptor_src = transcript_dir / "concatenated_acceptor_after_ali.fasta"
             if acceptor_src.exists():
-                seed_msa_path_dir.mkdir(parents=True, exist_ok=True)
-                copy_file(acceptor_src, seed_msa_path_dir / "acceptor.fasta")
+                acceptor_dest_dir = seed_msa_path_dir / "can"
+                acceptor_dest_dir.mkdir(parents=True, exist_ok=True)
+                copy_file(acceptor_src, acceptor_dest_dir / "acceptor.fasta")
                 acceptor_copied = True
 
         # expanded/MSA_path_query: donor + acceptor always; other s_exons only in all_path mode
@@ -386,7 +388,9 @@ def copy_msa_outputs(
         donor_acceptor = [p for p in filtered_fasta if p.stem in ("msa_s_exon_donor", "msa_s_exon_acceptor")]
         other_s_exons = [p for p in filtered_fasta if p.stem not in ("msa_s_exon_donor", "msa_s_exon_acceptor")] if all_path else []
         to_copy = donor_acceptor + other_s_exons
-        if to_copy:
+        # _no_filtered files exist only in all_path_and_filter mode → copy as _raw
+        raw_s_exons = [p for p in all_fasta if "no_filtered" in p.name.lower()] if all_path else []
+        if to_copy or raw_s_exons:
             dest_expanded = msa_path_dir / subdir
             dest_expanded.mkdir(parents=True, exist_ok=True)
             for src in to_copy:
@@ -395,36 +399,28 @@ def copy_msa_outputs(
                     base_name = base_name[4:]
                 copy_file(src, dest_expanded / f"{base_name}_expanded.fasta")
                 copied_s_exons += 1
+            for src in raw_s_exons:
+                base_name = src.stem.replace("_no_filtered", "")
+                if base_name.startswith("msa_"):
+                    base_name = base_name[4:]
+                copy_file(src, dest_expanded / f"{base_name}_raw.fasta")
+                copied_s_exons += 1
 
-        # MSA_path_query/raw/: _no_filtered files + donor + acceptor (only in all_path mode)
-        if all_path:
-            raw_fasta = [
-                p for p in all_fasta
-                if "no_filtered" in p.name.lower()
-                or p.stem in ("msa_s_exon_donor", "msa_s_exon_acceptor")
-            ]
-            if raw_fasta:
-                dest_raw = raw_msa_path_dir / subdir
-                dest_raw.mkdir(parents=True, exist_ok=True)
-                for src in raw_fasta:
-                    base_name = src.stem
-                    if base_name.startswith("msa_"):
-                        base_name = base_name[4:]
-                    base_name = base_name.replace("_no_filtered", "")
-                    copy_file(src, dest_raw / f"{base_name}.fasta")
-
-        # seed/HMM: donor, acceptor, and per-s-exon HMMs from transcript dir root
-        for hmm_src, hmm_dest in [
-            (transcript_dir / "hmm_donor.hmm", hmm_dir / "donor.hmm"),
-            (transcript_dir / "hmm_acceptor.hmm", hmm_dir / "acceptor.hmm"),
+        # seed/HMM/can|alt/: donor, acceptor, and per-s-exon HMMs from transcript dir root
+        hmm_subdir = hmm_dir / subdir
+        for hmm_src, hmm_name in [
+            (transcript_dir / "hmm_donor.hmm", "donor.hmm"),
+            (transcript_dir / "hmm_acceptor.hmm", "acceptor.hmm"),
         ]:
             if hmm_src.exists():
-                copy_file(hmm_src, hmm_dest)
+                hmm_subdir.mkdir(parents=True, exist_ok=True)
+                copy_file(hmm_src, hmm_subdir / hmm_name)
         for hmm_src in sorted(transcript_dir.glob("msa_s_exon_*.hmm")):
             base_name = hmm_src.stem
             if base_name.startswith("msa_"):
                 base_name = base_name[4:]
-            copy_file(hmm_src, hmm_dir / f"{base_name}.hmm")
+            hmm_subdir.mkdir(parents=True, exist_ok=True)
+            copy_file(hmm_src, hmm_subdir / f"{base_name}.hmm")
 
     if not donor_copied:
         warnings.append(f"concatenated_donor_after_ali.fasta not found in any transcript dir under {align_root}")
@@ -447,7 +443,7 @@ def copy_msa_outputs(
 
 
 def choose_phylogeny_source(event_dir: Path) -> Optional[Path]:
-    for candidate_name in ("date_a3m", "date_thoraxe"):
+    for candidate_name in ("date_a3m",):
         candidate = event_dir / candidate_name
         if not candidate.exists():
             continue
@@ -515,16 +511,6 @@ def build_phylogeny(event_dir: Path, target_dir: Path, warnings: list[str]) -> N
 
     copy_candidate(source_dir, ["annotated_tree.png"], target_dir / "tree.png", warnings)
 
-    info_lines = [
-        f"source_directory: {source_dir}",
-        "preferred_source_order: date_a3m > date_thoraxe",
-    ]
-    if phylogeny_warnings:
-        info_lines.append("notes:")
-        for entry in phylogeny_warnings:
-            info_lines.append(f"- {entry}")
-
-    (target_dir / "info.txt").write_text("\n".join(info_lines) + "\n", encoding="utf-8")
 
 
 def reorganize_outputs(output_base: Path, gene: str, event: str, all_path: bool = False, mode: str = "c") -> list[str]:
