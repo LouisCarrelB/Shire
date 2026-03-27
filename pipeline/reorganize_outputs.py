@@ -13,11 +13,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 
-def sanitize_component(value: Optional[str], fallback: str) -> str:
+def sanitize_component(value: Optional[str], fallback: str, max_len: int = 200) -> str:
     raw = (value or "").strip() or fallback
     safe = raw.replace("/", "_").replace("\\", "_")
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", safe)
     safe = safe.strip("._")
+    safe = safe[:max_len] if len(safe) > max_len else safe
     return safe or fallback
 
 
@@ -153,22 +154,13 @@ def build_msa_input(event_dir: Path, target_dir: Path, gene_default: str, warnin
         warnings.append(f"missing directory: {msas_input_dir}")
         return
 
-    seen_destinations: set[Path] = set()
-
     for label_dir in sorted(msas_input_dir.iterdir()):
         if not label_dir.is_dir():
             continue
 
         info_src = label_dir / "info.txt"
-        gene_id, transcript_id = parse_info_file(info_src)
 
-        gene_component = sanitize_component(gene_id, gene_default)
-        transcript_component = sanitize_component(transcript_id, label_dir.name)
-
-        destination = target_dir / gene_component / transcript_component
-        if destination in seen_destinations:
-            destination = target_dir / gene_component / f"{transcript_component}__{label_dir.name}"
-        seen_destinations.add(destination)
+        destination = target_dir / label_dir.name
         destination.mkdir(parents=True, exist_ok=True)
 
         copy_candidate(

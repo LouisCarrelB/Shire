@@ -8,11 +8,14 @@ Example based on ENSG00000006283, event 1 (skipped exon, cassette exon = `3_36`)
 Shire/
   event_<n>/
     MSA_input/
-      ENSG00000006283/ENST00000359106/
+      can/
         msa_annotated.a3m
         profile_a3m_to_query.png
         profile_a3m_to_event.png
         info.txt
+      alt/                          (absent for skipped exon)
+        msa_annotated.a3m
+        ...
     MSA_output/
       seed/
         CAN_seed.fasta
@@ -69,12 +72,13 @@ Three run modes control the content of `MSA_path_query/`:
 
 ## What each file is for
 
-### `MSA_input/<gene_id>/<transcript_id>/`
+### `MSA_input/can/` and `MSA_input/alt/`
 
 - `msa_annotated.a3m`: input alignment with event-region annotations.
 - `profile_a3m_to_query.png`: coverage profile against the full query sequence.
 - `profile_a3m_to_event.png`: coverage profile focused on the event region.
 - `info.txt`: run metadata (gene, transcript, CAN/ALT labels).
+- `alt/` is absent for skipped exon events.
 
 ### `MSA_output/seed/`
 
