@@ -21,6 +21,7 @@ params.start_from     = params.start_from     ?: "full"
 params.run_noncritical      = (params.run_noncritical == null ? true : params.run_noncritical)
 params.all_path             = false
 params.all_path_and_filter  = false
+params.lvl_filter_del       = params.lvl_filter_del ?: 2
 
 def event_type = (params.mode == 'c') ? 'cassette' :
                  (params.mode == 'm') ? 'mut_exclusive' : null
@@ -217,7 +218,7 @@ process CHECK_EVENT_DIR {
 process CF_MSA_LABEL {
   tag { "${gene}/${event}/${label}" }
   errorStrategy 'terminate'
-  cpus 1
+  cpus 8
   memory '96 GB'
   time '72h'
 
@@ -307,6 +308,7 @@ process ALIGN_LABEL {
     --filter_evalue ${params.filter_evalue} \
     ${params.filter_bit     != null ? "--filter_bit "     + params.filter_bit     : ""} \
     ${params.filter_bit_res != null ? "--filter_bit_res " + params.filter_bit_res : ""} \
+    --lvl_filter_del ${params.lvl_filter_del} \
     --extand \
     ${params.all_path_and_filter ? "--all_path_and_filter" : params.all_path ? "--all_path" : ""}
 
@@ -447,6 +449,20 @@ process ANNOTATE_A3M {
     exit 0
   fi
 
+  # Résoudre le nom des MSA non filtrés selon le mode :
+  #   cassette        -> can_no_filtered.fasta      (Alignement_ESG.py)
+  #   mut_exclusive   -> can_ali_no_filtered.fasta  (Redistribution.py)
+  can_nf="\${alignment_dir}/can_no_filtered.fasta"
+  [ -f "\${can_nf}" ] || can_nf="\${alignment_dir}/can_ali_no_filtered.fasta"
+  alt_nf="\${alignment_dir}/alt_no_filtered.fasta"
+  [ -f "\${alt_nf}" ] || alt_nf="\${alignment_dir}/alt_ali_no_filtered.fasta"
+
+  if [ ! -f "\${can_nf}" ] || [ ! -f "\${alt_nf}" ]; then
+    echo "[WARN] Missing no_filtered MSAs (tried can_no_filtered/can_ali_no_filtered). Skipping."
+    echo "OK" > annotate.done
+    exit 0
+  fi
+
   while IFS= read -r a3m_file; do
     [ -z "\${a3m_file:-}" ] && continue
     annotated_dir="\$(dirname "\${a3m_file}")"
@@ -456,8 +472,8 @@ process ANNOTATE_A3M {
 
     python3 "\${annot_script}" \
       --a3m "\${a3m_file}" \
-      --can_msa "\${alignment_dir}/can_ali.fasta" \
-      --alt_msa "\${alignment_dir}/alt_ali.fasta" \
+      --can_msa "\${can_nf}" \
+      --alt_msa "\${alt_nf}" \
       --out_a3m "\${annotated_out}" \
       --plot_can "\${plot_can}" \
       --plot_alt "\${plot_alt}" \
@@ -509,7 +525,7 @@ process MSA_ENTROPY {
     exit 0
   fi
 
-  python3 -u "\${qc_script}" "\${alignment_dir}" \
+  python3 -u "\${qc_script}" "\${alignment_dir}" "${params.mode}" \
     || echo "[WARN] MSA_entropy_plot failed for ${gene}/${event}"
 
   echo "OK" > msa_entropy.done
@@ -553,6 +569,10 @@ process DATE_A3M {
       "\${alignment_dir}/alt_ali.fasta" \
       "\${alignment_dir}/can_ali.fasta" \
       "\${thoraxe_table}" \
+      --event_type "${event_type}" \
+      ${params.timetree_dir          ? "--timetree_dir '${params.timetree_dir}'"                     : ""} \
+      ${params.reconstruction_method ? "--reconstruction_method ${params.reconstruction_method}"     : ""} \
+      ${ (params.msa_input_path ?: "").toString().trim() ? "--omic" : "" } \
       || echo "[WARN] date_by_two_msa (A3M) failed for ${gene}/${event}"
   else
     echo "[WARN] A3M dating skipped (missing ali_* or table)."
@@ -569,7 +589,7 @@ process REORGANIZE_OUTPUTS {
   tag { "${gene}/${event}" }
   errorStrategy 'terminate'
   cpus 1
-  memory '4 GB'
+  memory '32 GB'
   time '6h'
 
   input:
