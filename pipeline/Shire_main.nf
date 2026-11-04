@@ -22,6 +22,19 @@ params.run_noncritical      = (params.run_noncritical == null ? true : params.ru
 params.all_path             = false
 params.all_path_and_filter  = false
 params.lvl_filter_del       = params.lvl_filter_del ?: 2
+// Assignation CAN/ALT du pool (mut_exclusive) : vote par colonnes discriminantes
+// (defaut) ou softmax historique. Les cinq seuils du vote sont reglables.
+// Les defauts sont le reglage STRINGENT (mexlib.SETTINGS["stringent"]) :
+// kl_thr 2.0 / floor 0.2 / mincov 0.9 / agree_frac 0.65. Pour le relache,
+// passer --vote_mincov 0.5 --vote_agree_frac 0.5.
+params.assign           = params.assign           ?: 'vote'
+// NB : l'operateur ?: traite 0 et 0.0 comme faux en Groovy, ce qui ecrasait
+// silencieusement un seuil volontairement mis a zero. On teste donc la nullite.
+params.vote_kl_thr      = (params.vote_kl_thr     != null) ? params.vote_kl_thr     : 2.0
+params.vote_floor       = (params.vote_floor      != null) ? params.vote_floor      : 0.2
+params.vote_mincov      = (params.vote_mincov     != null) ? params.vote_mincov     : 0.9
+params.vote_min_agree   = (params.vote_min_agree  != null) ? params.vote_min_agree  : 2
+params.vote_agree_frac  = (params.vote_agree_frac != null) ? params.vote_agree_frac : 0.65
 
 def event_type = (params.mode == 'c') ? 'cassette' :
                  (params.mode == 'm') ? 'mut_exclusive' : null
@@ -394,6 +407,12 @@ process REDISTRIB {
     ${params.filter_bit     != null ? "--filter_bit "     + params.filter_bit     : ""} \
     ${params.filter_bit_res != null ? "--filter_bit_res " + params.filter_bit_res : ""} \
     --treshold_softmax 0.7 \
+    --assign ${params.assign} \
+    --vote_kl_thr ${params.vote_kl_thr} \
+    --vote_floor ${params.vote_floor} \
+    --vote_mincov ${params.vote_mincov} \
+    --vote_min_agree ${params.vote_min_agree} \
+    --vote_agree_frac ${params.vote_agree_frac} \
     --ali_can "\${alignment_dir}/can_ali.fasta" \
     --ali_alt "\${alignment_dir}/alt_ali.fasta"
 

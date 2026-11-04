@@ -131,6 +131,15 @@ _SPECIES_DB_PATH = os.environ.get(
 _UNIREF_NET_FALLBACK = os.environ.get("UNIREF_TAX_NET_FALLBACK", "0") == "1"
 _species_conn = None  # None = pas encore tenté ; False = indisponible
 
+# Nœuds de regroupement NCBI / metagénomiques qui ne sont PAS des espèces : à
+# exclure de la datation (sinon placés à la racine de l'arbre = LUCA artefactuel).
+_NONSPECIES_TAXA = {
+    "cellular organisms",
+    "environmental samples",
+    "unclassified sequences",
+    "prokaryotic environmental samples",
+}
+
 
 def _species_db():
     """Connexion sqlite read-only (singleton paresseux). Renvoie None si absente."""
@@ -160,7 +169,19 @@ def _species_from_local(accession):
         row = conn.execute(
             "SELECT species FROM tax WHERE ac=? LIMIT 1", (accession,)
         ).fetchone()
-        return row[0] if row and row[0] else None
+        sp = row[0] if row and row[0] else None
+        # Nœuds de regroupement NCBI (PAS des espèces) : taxonomie non résolue tombée
+        # sur un rang haut / metagénomique. Les traiter comme des espèces les place à
+        # la racine de l'arbre (life/LUCA artefactuel) ou avec une lignée dégénérée
+        # ("cellular;life", "prokaryotic;life"). On les renvoie comme un miss ->
+        # "Unknown" -> exclues du placement.
+        #   "cellular organisms" (taxid 131567, ~51 776 accs), "environmental samples"
+        #   (~11 121), "unclassified sequences" (~3 530), "prokaryotic environmental
+        #   samples". Les "X environmental sample" avec un vrai taxon X (lignée
+        #   complète) sont conservés.
+        if sp and sp.strip().lower() in _NONSPECIES_TAXA:
+            return None
+        return sp
     except Exception:
         return None
 
@@ -407,7 +428,7 @@ def build_newick_from_taxo(csv_path: str, newick_file: str) -> str:
             # Force every lineage through "Cellular organisms", placed right below
             # "life": normalise any existing variant to one canonical node, then
             # insert it right after "life" when the lineage doesn't already contain it.
-            CELL = "Cellular organisms"
+            CELL = "cellular_organisms"
             lineage = [CELL if t.lower().replace("_", " ").strip() == "cellular organisms"
                        else t for t in lineage]
             if CELL not in lineage:
@@ -1538,6 +1559,16 @@ def _lookup_lineage_by_geneid(gene_id: str, primary_map: dict, secondary_map: di
 
 
 def enriched_can_alt(csv_path, msa_path, ott_to_csv_path, output_path, table_kind=None):
+    # Un des deux jeux peut etre VIDE : un exon detecte chez tous les genres
+    # echantillonnes ne produit aucune sequence ABSENCE, donc pas de
+    # gene_organism_table_alt.csv. Ce n'est pas une erreur (conservation totale),
+    # mais l'absence du fichier faisait echouer toute la datation. On ecrit alors
+    # une table vide avec les bonnes colonnes et on continue.
+    if not os.path.exists(csv_path):
+        print(f"[INFO] {csv_path} absent (jeu {table_kind or '?'} vide) -> table enrichie vide")
+        pd.DataFrame(columns=["GeneID", "Organism", "full_taxonomy"]).to_csv(
+            output_path, sep="\t", index=False)
+        return
     df_input = pd.read_csv(csv_path, sep='\t')
     df_ott = pd.read_csv(ott_to_csv_path, sep='\t')
     if "GeneID" not in df_input.columns:
@@ -1623,27 +1654,82 @@ def _expand_to_species(ncbi: str) -> list:
     return result
 
 
+# Index TimeTree exposés par build_dated_tree pour que _date_node_dated puisse
+# lire l'âge d'un clade PAR SON NOM dans la référence (name -> NCBI -> nœud TTOL),
+# au lieu de la profondeur de l'arbre de gène (en partie interpolée).
+_TT_NAME_TO_NCBI = None
+_GENUS_LINEAGE = {}
+_TT_TTOL_IDX = None
+
+
+def _clade_age_by_name(name):
+    """Âge de divergence d'un clade nommé, lu dans TTOL (nom -> NCBI -> nœud TTOL
+    -> profondeur). Renvoie None si non trouvé, ou si l'âge est ~0 (clade réduit
+    à un tip dans TTOL = non datable)."""
+    if not name or _TT_NAME_TO_NCBI is None or _TT_TTOL_IDX is None:
+        return None
+    ncbi = _TT_NAME_TO_NCBI.get(name)
+    if not ncbi or ncbi not in _TT_TTOL_IDX:
+        return None
+    try:
+        age = _TT_TTOL_IDX[ncbi].get_farthest_leaf(topology_only=False)[1]
+        return age if (age and age > 0.0) else None
+    except Exception:
+        return None
+
+
 def _date_node_dated(ete_node):
-    """Date un nœud d'un arbre déjà daté (branches en MYA, ultrametrique).
-    Âge = profondeur du nœud = somme des longueurs de branche jusqu'à la feuille
-    la plus lointaine (get_farthest_leaf). Pas d'API, pas de dict humain.
-    Retourne (clade_label, age_mya).
+    """Âge REPORTÉ d'un nœud d'émergence — lu par NOM dans la référence, JAMAIS
+    par la profondeur de l'arbre de gène (qui est en partie interpolée/simulée et
+    donne des artefacts, ex. Corvidae=0 via un MRCA dégénéré sur des doublons de
+    genre).
+
+    Priorité :
+      1) dict canonique _HUMAN_LINEAGE_AGES (backbone humain),
+      2) sinon lookup TTOL par nom (name -> NCBI -> nœud TTOL -> âge),
+      3) sinon 'Unknown'.
+
+    La RECONSTRUCTION (choix de b*) est inchangée : Hard Dollo utilise toujours
+    les longueurs de branche. Cette fonction ne fait que REPORTER l'âge du clade
+    déjà choisi -> les clades d'émergence ne bougent pas, seuls les âges.
+    Retourne (clade_label, age_mya | 'Unknown').
     """
     clade_label = ete_node.name if ete_node.name else "unnamed_clade"
     if not ete_node.name:
-        for _n in ete_node.traverse("preorder"):
-            if _n is ete_node:
-                continue
-            if _n.name and not _n.is_leaf():
-                clade_label = _n.name
-                break
-    if ete_node.is_leaf():
-        return clade_label, 0.0
-    try:
-        _leaf, age = ete_node.get_farthest_leaf()
+        # Un noeud anonyme est nomme par le DERNIER ANCETRE COMMUN des lignees
+        # taxonomiques de ses feuilles. L'ancien repli prenait le premier descendant
+        # interne nomme en preorder, ce qui retourne une branche fille quand le noeud
+        # est une vraie bifurcation (vu : Chondrichthyes rapporte pour un noeud
+        # Gnathostomata). Le LCA ne depend d'aucun ordre de parcours.
+        lins = [_GENUS_LINEAGE.get(str(l.name).split("_")[0]) for l in ete_node.get_leaves()]
+        lins = [x for x in lins if x]
+        if lins:
+            common = set(lins[0]).intersection(*(set(x) for x in lins[1:])) if len(lins) > 1 else set(lins[0])
+            for tax in lins[0]:
+                if tax in common:
+                    clade_label = tax
+                    break
+        if clade_label == "unnamed_clade":
+            for _n in ete_node.traverse("preorder"):
+                if _n is ete_node:
+                    continue
+                if _n.name and not _n.is_leaf():
+                    clade_label = _n.name
+                    break
+    # 1) dict canonique (exact, puis normalisé espaces->underscores/casse pour
+    #    "Cellular organisms" -> "cellular_organisms").
+    if clade_label in _HUMAN_LINEAGE_AGES:
+        return clade_label, round(float(_HUMAN_LINEAGE_AGES[clade_label]), 1)
+    _norm = clade_label.strip().replace(" ", "_").lower()
+    for _k, _v in _HUMAN_LINEAGE_AGES.items():
+        if _k.lower() == _norm:
+            return clade_label, round(float(_v), 1)
+    # 2) lookup TTOL par nom du clade
+    age = _clade_age_by_name(clade_label)
+    if age is not None:
         return clade_label, round(float(age), 1)
-    except Exception as e:
-        return clade_label, f"Unknown ({e})"
+    # 3) sinon : Unknown (pas de profondeur d'arbre bricolé, pas de faux 0)
+    return clade_label, "Unknown"
 
 
 def _date_node(ete_node, ott_csv_path):
@@ -1776,10 +1862,93 @@ def _load_timetree_indexes(tt_files: dict):
     return ttol_idx, genus_to_ttleaf, genus_to_ttleaves, name_to_ncbi, tt_v5, tt_ttol
 
 
+# Taxons non datables : virus (transfert horizontal, pas de position dans l'arbre
+# cellulaire), metagenomes, constructions synthetiques et regroupements NCBI non
+# resolus. Les garder comme feuilles les place a la racine ou fabrique une fausse
+# presence profonde. Le filtre TimeTree les elimine deja pour les arbres au genre
+# (omicsMSA), mais pas pour les arbres a l'espece (ColabFold), ou ils subsistent
+# (ex. Bird_metagenome compte PRESENT sur HsaEX0056040).
+_UNDATABLE_RE = re.compile(
+    r"(?:"
+    r"(?:virus(?:es)?|viridae|viricota|viricetes|virales|virinae|viroid)(?=$|[^A-Za-z])|"
+    r"(?:^|[_\- ])(?:bacteriophage|"
+    r"metagenom\w*|"
+    r"synthetic[_\- ]?construct|artificial[_\- ]?sequence|expression[_\- ]?vector|"
+    r"cloning[_\- ]?vector|plasmid|"
+    r"unclassified|unidentified|uncultured|environmental[_\- ]?sample)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+# Sous-ensemble viral : seul cas ou l'exclusion est reportee dans dating.txt
+# (capture de gene eucaryote par des virus geants = signal reel). Metagenomes,
+# sequences synthetiques et taxons non classes sont ecartes sans mention.
+_VIRUS_RE = re.compile(
+    r"(?:virus(?:es)?|viridae|viricota|viricetes|virales|virinae|viroid)(?=$|[^A-Za-z])"
+    r"|(?:^|[_\- ])bacteriophage",
+    re.IGNORECASE,
+)
+
+
+def _is_viral_taxon(name) -> bool:
+    return bool(name) and bool(_VIRUS_RE.search(str(name)))
+
+
+def _is_undatable_taxon(name) -> bool:
+    """True si ce nom de feuille ne doit pas entrer dans la datation.
+
+    Un nom VIDE en fait partie : la resolution taxonomique a echoue, le taxon
+    n'est pas datable, et ETE3 ecrit alors une feuille anonyme qui rend le
+    newick illisible a la relecture.
+    """
+    if name is None or not str(name).strip():
+        return True
+    return bool(_UNDATABLE_RE.search(str(name)))
+
+
+def _prune_undatable_leaves(tree, label=""):
+    """Retire les feuilles non datables et les noeuds internes devenus unaires.
+
+    Retourne la liste des noms retires. L'arbre est modifie en place.
+    """
+    bad = [l for l in tree.get_leaves() if _is_undatable_taxon(l.name)]
+    if not bad:
+        return []
+    names = [l.name for l in bad]
+    for leaf in bad:
+        parent = leaf.up
+        leaf.detach()
+        # remonte tant que le parent n'a plus qu'un enfant (ou plus aucun)
+        while parent is not None and not parent.is_root():
+            if len(parent.children) == 0:
+                nxt = parent.up
+                parent.detach()
+                parent = nxt
+            elif len(parent.children) == 1:
+                nxt = parent.up
+                parent.delete(prevent_nondicotomic=False, preserve_branch_length=True)
+                parent = nxt
+            else:
+                break
+    print(f"[INFO] {label}dating: {len(names)} undatable leaves removed "
+          f"({', '.join(sorted(set(names))[:6])}{'...' if len(set(names)) > 6 else ''})")
+    try:
+        tree.add_feature("_undatable_removed", names)
+    except Exception:
+        pass
+    return names
+
+
 def build_dated_tree(tree_nwk: str, ott_to_csv: str, tt_files: dict) -> "Tree":
     """Assign branch lengths in Ma to per-gene tree using TimeTree indexes."""
     sys.setrecursionlimit(100_000)
     ttol_idx, genus_to_ttleaf, genus_to_ttleaves, name_to_ncbi, tt_v5, tt_ttol = _load_timetree_indexes(tt_files)
+
+    # Expose les index pour _date_node_dated (lookup d'âge par nom de clade).
+    global _TT_NAME_TO_NCBI, _TT_TTOL_IDX, _GENUS_LINEAGE
+    _TT_NAME_TO_NCBI = name_to_ncbi
+    _TT_TTOL_IDX = ttol_idx
 
     # genus → NCBI and genus → OTT lineage (normalised token set) from ott_csv
     genus_to_ncbi = {}
@@ -1792,9 +1961,12 @@ def build_dated_tree(tree_nwk: str, ott_to_csv: str, tt_files: dict) -> "Tree":
             if g and n and n not in ("", "nan") and g not in genus_to_ncbi:
                 genus_to_ncbi[g] = n
             if g and g not in genus_to_lineage:
-                toks = {t.strip() for t in str(row.get("taxo_otol", "") or "").split(";") if t.strip()}
-                if toks:
-                    genus_to_lineage[g] = toks
+                lin = [t.strip() for t in str(row.get("taxo_otol", "") or "").split(";") if t.strip()]
+                if lin:
+                    genus_to_lineage[g] = set(lin)
+                    # version ORDONNEE (feuille -> racine) : sert a nommer les noeuds
+                    # anonymes par leur dernier ancetre commun.
+                    _GENUS_LINEAGE[g] = lin
 
     tree = Tree(tree_nwk, quoted_node_names=True, format=1)
 
@@ -1861,6 +2033,11 @@ def build_dated_tree(tree_nwk: str, ott_to_csv: str, tt_files: dict) -> "Tree":
         if node.is_leaf():
             return 0.0
         nm = (node.name or "").strip("'\"")
+        # 0. âge canonique du clade (référence TimeTree, _HUMAN_LINEAGE_AGES) :
+        #    le plus fiable. Sert d'ancrage à la monotonie et évite les
+        #    aberrations des stratégies MRCA (ex. Eumetazoa 2683 Ma).
+        if nm in _HUMAN_LINEAGE_AGES:
+            return float(_HUMAN_LINEAGE_AGES[nm])
         # 1. nom de clade -> NCBI (names.dmp) -> TTOL Internal Labelled (direct)
         ncbi_id = name_to_ncbi.get(nm)
         if ncbi_id and ncbi_id in ttol_idx:
@@ -1878,15 +2055,42 @@ def build_dated_tree(tree_nwk: str, ott_to_csv: str, tt_files: dict) -> "Tree":
                 return _ttol_node_age(tt_ttol.get_common_ancestor(ttol_tips))
             except Exception:
                 pass
-        # 3. MRCA dans TT5 par nom de genre, validé taxonomiquement (anti-homonymie)
-        tt5_leaves = []
+        # 3. MRCA dans TT5. Résolution des homonymes par ANCRAGE : les genres à
+        #    occurrence UNIQUE dans TT5 servent d'ancres (position sans ambiguïté) ;
+        #    pour chaque genre homonyme (plusieurs occurrences, ex. Calamus poisson
+        #    vs palmier) on retient l'occurrence topologiquement la plus proche du
+        #    clade défini par les ancres.
+        anchors = []                       # feuilles des genres à occurrence unique
+        homonyms = []                      # listes d'occurrences des genres homonymes
         for g in leaf_genera:
-            if g not in genus_to_ttleaf:
+            occs = genus_to_ttleaves.get(g)
+            if not occs:
                 continue
-            leaf = genus_to_ttleaf[g]
-            if not _tt5_leaf_matches_lineage(leaf, genus_to_lineage.get(g)):
-                continue
-            tt5_leaves.append(leaf)
+            if len(occs) == 1:
+                if _tt5_leaf_matches_lineage(occs[0], genus_to_lineage.get(g)):
+                    anchors.append(occs[0])
+            else:
+                homonyms.append(occs)
+        tt5_leaves = list(anchors)
+        if homonyms:
+            anchor_node = None
+            if len(anchors) >= 2:
+                try:
+                    anchor_node = tt_v5.get_common_ancestor(anchors)
+                except Exception:
+                    anchor_node = None
+            elif len(anchors) == 1:
+                anchor_node = anchors[0]
+            for occs in homonyms:
+                if anchor_node is None:
+                    tt5_leaves.append(occs[0])        # aucune ancre : best effort
+                else:
+                    def _tdist(l, _a=anchor_node):
+                        try:
+                            return tt_v5.get_distance(l, _a, topology_only=True)
+                        except Exception:
+                            return float("inf")
+                    tt5_leaves.append(min(occs, key=_tdist))
         if len(tt5_leaves) >= 2:
             try:
                 mrca = tt_v5.get_common_ancestor(tt5_leaves)
@@ -1914,28 +2118,100 @@ def build_dated_tree(tree_nwk: str, ott_to_csv: str, tt_files: dict) -> "Tree":
         child_ages = [node_age[id(c)] for c in node.children if node_age.get(id(c)) is not None]
         node_age[id(node)] = (parent_age + max(child_ages)) / 2.0 if child_ages else parent_age * 0.75
 
-    # longueurs de branches (Ma) : cap 250 Ma sur terminales, plancher 0.5
+    # --- Rendre l'arbre ULTRAMÉTRIQUE (correctif "newick honnête") ---
+    # Les âges sont cherchés indépendamment par nœud, donc NON monotones : un
+    # descendant peut ressortir plus vieux que son ancêtre (ex. Eumetazoa 2683
+    # sous Metazoa). On corrige AVANT de calculer les branches :
+    #   1) monotonie (down-cap en preorder) : un nœud ne peut pas être plus
+    #      vieux que son parent -> les aberrations profondes sont capées sur
+    #      l'ancêtre sain (ancré par l'âge canonique quand il existe) ;
+    #   2) feuilles = 0 (le présent) -> l'arbre devient réellement ultramétrique.
+    #
+    # SHIRE_DATING_NO_MONOTONIC=1 desactive la contrainte de monotonie (les
+    # feuilles restent mises a 0). Uniquement destine aux tests de robustesse de
+    # l'heuristique de datation ; sans effet par defaut.
+    _no_mono = os.environ.get("SHIRE_DATING_NO_MONOTONIC", "0") == "1"
+    for node in tree.traverse("preorder"):
+        if node.is_root():
+            continue
+        parent_age = node_age.get(id(node.up), 0.0) or 0.0
+        my_age = node_age.get(id(node), 0.0) or 0.0
+        if node.is_leaf():
+            node_age[id(node)] = 0.0
+        else:
+            node_age[id(node)] = my_age if _no_mono else min(my_age, parent_age)
+
+    # longueurs de branches (Ma) = age(parent) - age(nœud) >= 0.
+    # Plus de plancher 0.5 ni de cap 250 Ma : ces bidouilles ne servaient qu'à
+    # masquer le non-monotone et gonflaient get_farthest_leaf (Bilateria 825,
+    # Eumetazoa 2683...). L'arbre est maintenant ultramétrique par construction.
     for node in tree.traverse():
         if node.is_root():
             node.dist = 0.0
             continue
         parent_age = node_age.get(id(node.up), 0.0) or 0.0
         my_age = node_age.get(id(node), 0.0) or 0.0
-        raw = parent_age - my_age
-        if node.is_leaf() and raw > _MAX_TERMINAL_BRANCH:
-            my_age = max(0.0, parent_age - _MAX_TERMINAL_BRANCH)
-            node_age[id(node)] = my_age
-            raw = parent_age - my_age
-        node.dist = max(0.5, raw)
+        node.dist = max(0.0, parent_age - my_age)
 
     print("[INFO] dated via TTOL (make_DATA_vf_v3 method)")
 
+    # Cap tree depth at LUCA. Non-monotone TTOL age assignments can inflate the
+    # deepest root->tip path well beyond any real age (seen: 7510 Ma on
+    # pan-cellular MEX trees). If the deepest path exceeds LUCA (cellular
+    # organisms ~4250 Ma), rescale all branch lengths proportionally so the tree
+    # tops out at LUCA. Shallow trees (e.g. cassette) stay below the ceiling and
+    # are left untouched.
+    # SHIRE_DATING_NO_CAP=1 desactive le plafond LUCA (tests de robustesse).
+    _LUCA_MAX = _HUMAN_LINEAGE_AGES.get("cellular_organisms", 4250.0)
+    if os.environ.get("SHIRE_DATING_NO_CAP", "0") == "1":
+        _LUCA_MAX = float("inf")
+    try:
+        _far_leaf, max_depth = tree.get_farthest_leaf(topology_only=False)
+        if max_depth and max_depth > _LUCA_MAX:
+            scale = _LUCA_MAX / max_depth
+            for node in tree.traverse():
+                node.dist *= scale
+            print(f"[INFO] dated tree depth {max_depth:.1f} Ma > {_LUCA_MAX} Ma "
+                  f"→ rescaled x{scale:.4f} to cap at LUCA")
+    except Exception as e:
+        print(f"[WARN] LUCA depth cap failed: {e}")
+
+    # Virus / metagenomes / sequences synthetiques : hors datation (cf.
+    # _UNDATABLE_RE). Couvre Hard Dollo, Hard Dollo MEX et PastML, qui
+    # travaillent tous sur cet arbre.
+    _prune_undatable_leaves(tree, label="build_dated_tree ")
 
     return tree
 
 
+def _query_anchor_genus(output_folder):
+    """Genre de la SEQUENCE REQUETE, le seul que b* ne peut pas exclure.
+
+    L'evenement est DEFINI sur la sequence requete : elle ne peut pas etre un faux
+    positif, et le modele ne doit pas avoir le droit de l'ecarter via le taux d'erreur
+    aux feuilles. Sans cette contrainte, Hard Dollo place parfois l'origine dans un
+    clade qui EXCLUT la requete, ce qui est impossible par construction (vu sur 5
+    evenements ColabFold a faible densite de porteurs : 0,7 a 10 % des genres).
+
+    Le genre est deduit du prefixe de l'identifiant de gene present dans le chemin de
+    sortie : ENSG0... = Ensembl humain -> Homo. Les autres prefixes ne sont pas mappes
+    et l'ancrage est alors desactive (avec un avertissement), plutot que de deviner.
+
+    Renvoie un set d'au plus un genre.
+    """
+    m = re.search(r"(ENS[A-Z]*G\d+)", str(output_folder))
+    if not m:
+        return set()
+    gid = m.group(1)
+    if gid.startswith("ENSG0"):
+        return {"Homo"}
+    print(f"[WARN] genre de la requete inconnu pour {gid} : datation sans ancrage")
+    return set()
+
+
 def reconstruct_hard_dollo(dated_tree, output_tsv_path: str, output_folder: str,
-                            date_output: str, ott_to_csv: str, omic: bool = False):
+                            date_output: str, ott_to_csv: str, omic: bool = False,
+                            anchor_genera=None):
     """Hard Dollo ML reconstruction (Alekseyenko 2008) on a dated tree."""
     import scipy.optimize
 
@@ -1948,21 +2224,23 @@ def reconstruct_hard_dollo(dated_tree, output_tsv_path: str, output_folder: str,
     # alors la présence au genre (CAN/BOTH prioritaire) pour ne pas perdre un CAN
     # porté par une entrée espèce (ex. Ornithorhynchus_anatinus -> Ornithorhynchus).
     # Hors OMIC : comportement historique inchangé (match par nom exact).
+    # Agregation au GENRE, inconditionnelle : build_dated_tree normalise TOUJOURS
+    # les feuilles au genre pour matcher TimeTree, quel que soit --omic. Conditionner
+    # l'agregation sur --omic (transmis seulement avec --msa-input-path, cf.
+    # Shire_main.nf) laissait les etats indexes a l'espece face a des feuilles au
+    # genre : aucune correspondance, tout retombait sur ALT et la datation
+    # s'effondrait (vu sur les MSA ColabFold : 6 genres presents au lieu de 250).
+    # Meme choix que reconstruct_hard_dollo_mex, qui agrege deja sans condition.
     species_presence = {}
-    if omic:
-        for sp, grp in df.groupby("Species"):
-            genus = str(sp).split("_")[0]
-            is_can = ("CAN" in set(grp["Presence"])) or ("BOTH" in set(grp["Presence"]))
-            if is_can:
-                species_presence[genus] = "CAN"
-            else:
-                species_presence.setdefault(genus, "ALT")
-    else:
-        for sp, grp in df.groupby("Species"):
-            states = set(grp["Presence"])
-            species_presence[sp] = "CAN" if ("CAN" in states or "BOTH" in states) else "ALT"
+    for sp, grp in df.groupby("Species"):
+        genus = str(sp).split("_")[0]
+        is_can = ("CAN" in set(grp["Presence"])) or ("BOTH" in set(grp["Presence"]))
+        if is_can:
+            species_presence[genus] = "CAN"
+        else:
+            species_presence.setdefault(genus, "ALT")
 
-    _key = (lambda n: n.split("_")[0]) if omic else (lambda n: n)
+    _key = lambda n: str(n).split("_")[0]
     for leaf in dated_tree.get_leaves():
         leaf.add_feature("_obs", species_presence.get(_key(leaf.name), "ALT"))
 
@@ -2011,10 +2289,34 @@ def reconstruct_hard_dollo(dated_tree, output_tsv_path: str, output_folder: str,
         outside = set(dated_tree.get_leaves()) - set(node.get_leaves())
         return sum(np.log(1 - EPS) if l._obs == "ALT" else np.log(EPS) for l in outside)
 
+    # Genres ancres : attestes par la SEED, donc non rejetables comme faux positifs.
+    # b* doit les contenir tous -> l'origine ne peut pas exclure la sequence requete.
+    anchors = set(anchor_genera or ())
+    if anchors:
+        # La requete doit etre PORTEUSE : si son genre est absent de l'arbre ou n'y
+        # porte pas l'exon, il n'y a aucun porteur credible et l'evenement n'est pas
+        # datable. Produire une origine dans ce cas donne un clade arbitraire (vu :
+        # Rhabditida, Lepidosauria sur zero porteur).
+        carriers = {str(l.name).split("_")[0] for l in dated_tree.get_leaves()
+                    if species_presence.get(_key(l.name), "ALT") == "CAN"}
+        missing = anchors - carriers
+        if missing:
+            print(f"[WARN] la requete ({', '.join(sorted(missing))}) ne porte pas l'exon "
+                  f"apres filtrage : evenement non datable, pas de date.txt")
+            return None
+        print(f"[INFO] hard_dollo: b* contraint a contenir {', '.join(sorted(anchors))}")
+
+    def _covers_anchors(node):
+        if not anchors:
+            return True
+        return anchors <= {str(l.name).split("_")[0] for l in node.get_leaves()}
+
     # Find b* (gain branch)
     best_logL = -np.inf
     b_star = None
     for node in dated_tree.traverse("preorder"):
+        if not _covers_anchors(node):
+            continue
         # racine incluse comme candidat b* (comme hard_dollo_ml de V4_all) :
         # 8/13 gènes ont le gain à la racine ; l'exclure force un cran trop récent.
         score = log_lk[id(node)][1] + _outside_alt(node)
@@ -2049,6 +2351,14 @@ def reconstruct_hard_dollo(dated_tree, output_tsv_path: str, output_folder: str,
         emergence_name = b_star.name or None
         clade_emerg, age_emerg = _date_node_dated(b_star)
 
+    # Virus ecartes de la phylogenie mais PORTEURS de l'exon : signal reel de
+    # capture de gene par des virus geants, on le reporte. Les autres taxons non
+    # datables (metagenomes, constructions synthetiques) sont tus.
+    viral_present = sorted({
+        n for n in getattr(dated_tree, "_undatable_removed", [])
+        if _is_viral_taxon(n) and species_presence.get(_key(n), "ALT") == "CAN"
+    })
+
     with open(date_output, "w", encoding="utf-8") as f:
         f.write(f"Ancestral state: Absence\n")
         f.write(f"Clade ancestral: {clade_root}\n")
@@ -2056,6 +2366,193 @@ def reconstruct_hard_dollo(dated_tree, output_tsv_path: str, output_folder: str,
         if b_star is not None:
             f.write(f"\nClade emergence: {clade_emerg}\n")
             f.write(f"Date emergence: {age_emerg} MYA\n")
+        if viral_present:
+            f.write(f"\nAlso detected in viruses (excluded from dating): "
+                    f"{', '.join(viral_present)}\n")
+
+    return emergence_name
+
+
+def _hard_dollo_fit(dated_tree, present_keys, key_fn, EPS=0.05):
+    """Fit one single-origin (Dollo) binary character on a dated tree.
+
+    A leaf is in state 1 (exon present) iff key_fn(leaf.name) is in
+    present_keys, else state 0 (absent). Same irreversible Felsenstein
+    machinery as reconstruct_hard_dollo (loss rate q_loss estimated by ML).
+
+    Returns (b_star, best_logL) where b_star is the ML single-origin node.
+    """
+    import scipy.optimize
+
+    for leaf in dated_tree.get_leaves():
+        leaf.add_feature("_present", 1 if key_fn(leaf.name) in present_keys else 0)
+
+    def _felsenstein(q_loss):
+        log_lk = {}
+        for node in dated_tree.traverse("postorder"):
+            if node.is_leaf():
+                p = node._present
+                log_lk[id(node)] = [
+                    np.log(1 - EPS) if p == 0 else np.log(EPS),      # state 0 = absent
+                    np.log(EPS)     if p == 0 else np.log(1 - EPS),  # state 1 = present
+                ]
+            else:
+                lk = [0.0, 0.0]
+                for child in node.children:
+                    t = max(child.dist, 0.1)
+                    p_stay = np.exp(-q_loss * t)
+                    clk = log_lk[id(child)]
+                    lk[0] += clk[0]  # absent parent: child must stay absent
+                    lk[1] += np.logaddexp(
+                        np.log(p_stay)     + clk[1],
+                        np.log(1 - p_stay) + clk[0],
+                    )
+                log_lk[id(node)] = lk
+        return log_lk
+
+    root = dated_tree.get_tree_root()
+
+    def neg_logL(log_q):
+        lk = _felsenstein(np.exp(log_q))
+        return -lk[id(root)][1]
+
+    res = scipy.optimize.minimize_scalar(neg_logL, bounds=(-10, np.log(20)), method="bounded")
+    log_lk = _felsenstein(np.exp(res.x))
+
+    def _outside_absent(node):
+        outside = set(dated_tree.get_leaves()) - set(node.get_leaves())
+        return sum(np.log(1 - EPS) if l._present == 0 else np.log(EPS) for l in outside)
+
+    best_logL, b_star = -np.inf, None
+    for node in dated_tree.traverse("preorder"):
+        score = log_lk[id(node)][1] + _outside_absent(node)
+        if score > best_logL:
+            best_logL, b_star = score, node
+    return b_star, best_logL
+
+
+def _age_num(node):
+    """Numeric age (Ma) of a dated node, or -1.0 if not datable."""
+    _, age = _date_node_dated(node)
+    try:
+        return float(age)
+    except (TypeError, ValueError):
+        return -1.0
+
+
+def reconstruct_hard_dollo_mex(dated_tree, output_tsv_path, output_folder,
+                               date_output, ott_to_csv, omic=False):
+    """Hard Dollo reconstruction for mutually exclusive exons.
+
+    Biological model: the two exons arise once, together, from an ancestral
+    tandem duplication (root = BOTH). No exon is gained inside the tree; each
+    exon can only be lost, irreversibly (Dollo). We fit each exon as a single
+    origin character, infer which one is ancestral (the older single-origin
+    node b*) and date the appearance of the derived (younger) exon.
+
+    Presence is aggregated to genus unconditionally, because the dated tree
+    tips are always genus-level (build_dated_tree), independently of --omic
+    (MEX typically runs in ColabFold mode, without --omic).
+
+    date.txt (English): root clade/age (BOTH ancestor), which exon is oldest,
+    and the derived exon's emergence clade/age. Returns the emergence node
+    name (derived exon's b*) for the star marker, or None.
+    """
+    df = pd.read_csv(output_tsv_path, sep="\t", dtype=str)
+
+    # Virus (surtout NCLDV/virus géants) : ils portent parfois un homologue de
+    # l'exon, mais par TRANSFERT HORIZONTAL (HGT), pas par descendance verticale.
+    # Ils n'ont pas de position/temps de divergence dans l'arbre cellulaire ->
+    # on les EXCLUT du dating (sinon ils fabriqueraient une fausse origine LUCA),
+    # mais on garde l'info "présent aussi chez virus" par forme (CAN/ALT) pour
+    # date.txt (signal réel : capture de gène eucaryote par des virus géants).
+    _VIRUS_RE = re.compile(r"virus|viricota|viridae", re.IGNORECASE)
+
+    # A genus carries CAN if any of its rows is CAN/BOTH, ALT if any is ALT/BOTH.
+    can_present, alt_present = set(), set()
+    viral_can, viral_alt = set(), set()
+    for sp, grp in df.groupby("Species"):
+        states = set(grp["Presence"])
+        has_c = "CAN" in states or "BOTH" in states
+        has_a = "ALT" in states or "BOTH" in states
+        if _VIRUS_RE.search(str(sp)):
+            if has_c:
+                viral_can.add(str(sp))
+            if has_a:
+                viral_alt.add(str(sp))
+            continue  # virus -> hors dating (HGT, non daté)
+        genus = str(sp).split("_")[0]
+        if has_c:
+            can_present.add(genus)
+        if has_a:
+            alt_present.add(genus)
+
+    key_fn = lambda n: str(n).strip("'\"").split("_")[0]
+
+    b_can = b_alt = None
+    if can_present:
+        b_can, _ = _hard_dollo_fit(dated_tree, can_present, key_fn)
+    if alt_present:
+        b_alt, _ = _hard_dollo_fit(dated_tree, alt_present, key_fn)
+
+    # Annotate: an internal node carries an exon iff it lies in that exon's
+    # single-origin subtree; leaves use their observed genus-level state.
+    can_nodes = set(b_can.traverse()) if b_can is not None else set()
+    alt_nodes = set(b_alt.traverse()) if b_alt is not None else set()
+    for node in dated_tree.traverse():
+        if node.is_leaf():
+            k = key_fn(node.name)
+            has_c, has_a = k in can_present, k in alt_present
+        else:
+            has_c, has_a = node in can_nodes, node in alt_nodes
+        node.add_feature("Presence", "BOTH" if (has_c and has_a)
+                         else "CAN" if has_c else "ALT" if has_a else "ALT")
+
+    root = dated_tree.get_tree_root()
+    clade_root, age_root = _date_node_dated(root)
+
+    # Ancestral exon = the one with the older (deeper) single-origin node;
+    # the other is the derived exon whose appearance we date at its b*.
+    oldest = derived = b_derived = None
+    if b_can is not None and b_alt is not None:
+        if _age_num(b_can) >= _age_num(b_alt):
+            oldest, derived, b_derived = "CAN", "ALT", b_alt
+        else:
+            oldest, derived, b_derived = "ALT", "CAN", b_can
+    elif b_can is not None:
+        oldest = "CAN"   # only CAN observed → single conserved form
+    elif b_alt is not None:
+        oldest = "ALT"
+
+    emergence_name = None
+    clade_der, age_der = "Unknown", "Unknown"
+    if b_derived is not None:
+        emergence_name = b_derived.name or None
+        clade_der, age_der = _date_node_dated(b_derived)
+
+    # Save annotated tree (same path as the other methods)
+    pastml_dir = os.path.join(output_folder, "final_tree_pastml")
+    os.makedirs(pastml_dir, exist_ok=True)
+    tree_out = os.path.join(pastml_dir, "named.tree_final_tree.nwk")
+    dated_tree.write(outfile=tree_out, format=1, features=["Presence"])
+    print(f"[OK] Hard Dollo (MEX) tree written to {tree_out}")
+
+    with open(date_output, "w", encoding="utf-8") as f:
+        f.write("Ancestral state: BOTH\n")
+        f.write(f"Root clade: {clade_root}\n")
+        f.write(f"Root age: {age_root} MYA\n")
+        f.write("\n")
+        f.write(f"Oldest exon: {oldest or 'Unknown'}\n")
+        if derived is not None:
+            f.write(f"Derived exon: {derived}\n")
+            f.write(f"Emergence clade: {clade_der}\n")
+            f.write(f"Emergence age: {age_der} MYA\n")
+        else:
+            f.write("Derived exon: none (single form observed)\n")
+        # Homologues viraux (hors dating, HGT) — par forme d'exon
+        f.write("\n")
+        f.write(f"Viral homologs (CAN): {', '.join(sorted(viral_can)) if viral_can else 'none'}\n")
+        f.write(f"Viral homologs (ALT): {', '.join(sorted(viral_alt)) if viral_alt else 'none'}\n")
 
     return emergence_name
 
@@ -2082,22 +2579,17 @@ def reconstruct_pastml(dated_tree, output_tsv_path: str, output_folder: str,
     annotation_path = os.path.join(pastml_dir, "annotation.tsv")
     # OMIC : tips au genre (build_dated_tree) mais "Species" parfois "Genus_species".
     # On agrège l'annotation au genre (Presence prioritaire). Hors OMIC : inchangé.
-    if omic:
-        genus_state = {}
-        for sp, grp in df.groupby("Species"):
-            genus = str(sp).split("_")[0]
-            is_pres = ("CAN" in set(grp["Presence"])) or ("BOTH" in set(grp["Presence"]))
-            if is_pres:
-                genus_state[genus] = "Presence"
-            else:
-                genus_state.setdefault(genus, "Absence")
-        rows = [{"ID": g, "state": s} for g, s in genus_state.items()]
-    else:
-        rows = []
-        for sp, grp in df.groupby("Species"):
-            states = set(grp["Presence"])
-            state = "Presence" if ("CAN" in states or "BOTH" in states) else "Absence"
-            rows.append({"ID": sp, "state": state})
+    # Agregation au GENRE, inconditionnelle : meme raison que dans
+    # reconstruct_hard_dollo (les feuilles de l'arbre date sont toujours au genre).
+    genus_state = {}
+    for sp, grp in df.groupby("Species"):
+        genus = str(sp).split("_")[0]
+        is_pres = ("CAN" in set(grp["Presence"])) or ("BOTH" in set(grp["Presence"]))
+        if is_pres:
+            genus_state[genus] = "Presence"
+        else:
+            genus_state.setdefault(genus, "Absence")
+    rows = [{"ID": g, "state": st} for g, st in genus_state.items()]
     pd.DataFrame(rows).to_csv(annotation_path, sep="\t", index=False)
 
     # Run PastML
@@ -2135,14 +2627,29 @@ def reconstruct_pastml(dated_tree, output_tsv_path: str, output_folder: str,
             else:
                 node_states[nid] = "ALT"
 
+    # La racine est SANS NOM dans le newick envoye a PastML ; PastML la designe
+    # par l'ID litteral "root" dans combined_ancestral_states. Sans ce repli, son
+    # etat n'etait jamais relu et elle retombait sur "ALT" par defaut.
     for node in dated_tree.traverse():
         key = node.name or ""
+        if node.is_root() and "root" in node_states:
+            key = "root"
         node.add_feature("Presence", node_states.get(key, "ALT"))
 
-    # Find emergence node: highest CAN node whose parent is ALT, with most CAN descendants
+    # Find emergence node: highest CAN node whose parent is ALT, with most CAN descendants.
+    # La RACINE est incluse comme candidat, comme dans reconstruct_hard_dollo : si
+    # PastML la reconstruit en Presence, le gain est a la racine (ou au-dessus).
+    # L'exclure forcait systematiquement un cran trop recent et rendait la
+    # comparaison avec Hard Dollo non comparable sur ces evenements.
     root = dated_tree.get_tree_root()
     candidate = None
     best_can_count = -1
+    if getattr(root, "Presence", "ALT") in ("CAN", "BOTH"):
+        candidate = root
+        best_can_count = sum(
+            1 for l in root.get_leaves()
+            if getattr(l, "Presence", "ALT") in ("CAN", "BOTH")
+        )
     for node in dated_tree.traverse("preorder"):
         if node.is_root():
             continue
@@ -2173,16 +2680,19 @@ def reconstruct_pastml(dated_tree, output_tsv_path: str, output_folder: str,
 
     clade_emerg, age_emerg = "Unknown", "Unknown"
     emergence_name = None
-    if candidate is not None and candidate is not root:
+    if candidate is not None:
         emergence_name = candidate.name or None
         clade_emerg, age_emerg = _date_node_dated(candidate)
 
+    # Meme convention de sortie que reconstruct_hard_dollo : le clade d'emergence
+    # est ecrit meme quand le gain est a la racine (il vaut alors le clade
+    # ancestral), sans quoi les deux methodes ne sont pas comparables.
     ancestral = "Absence" if candidate is not None and candidate is not root else "Presence"
     with open(date_output, "w", encoding="utf-8") as f:
         f.write(f"Ancestral state: {ancestral}\n")
         f.write(f"Clade ancestral: {clade_root}\n")
         f.write(f"Date ancestral: {age_root} MYA\n")
-        if candidate is not None and candidate is not root:
+        if candidate is not None:
             f.write(f"\nClade emergence: {clade_emerg}\n")
             f.write(f"Date emergence: {age_emerg} MYA\n")
 
@@ -2200,6 +2710,8 @@ def reconstruct_sankoff_cassette(final_nwk, output_tsv_path, output_folder, date
     STATES = ["CAN", "ALT"]
 
     tree = Tree(final_nwk, format=1)
+    # Sankoff n'utilise pas build_dated_tree : filtrage explicite ici.
+    _prune_undatable_leaves(tree, label="sankoff ")
     df = pd.read_csv(output_tsv_path, sep='\t', dtype=str)
 
     # Mapping species → état original (CAN/ALT/BOTH) et état DP (CAN ou ALT)
@@ -2327,6 +2839,10 @@ def main():
     parser.add_argument("--omic", action="store_true",
                         help="Mode OMIC (--msa-input-path) : agrège la présence au genre "
                              "pour matcher les tips genre produits par build_dated_tree.")
+    parser.add_argument("--render-full-tree", dest="render_full_tree", action="store_true",
+                        help="Produit l'ancienne image circulaire ETE3 complète "
+                             "(annotated_tree.png/svg). OFF par défaut (trop lourde) ; la "
+                             "représentation simplifiée est générée en aval (make_simple_trees).")
     args = parser.parse_args()
 
     output_folder = args.output_folder
@@ -2405,11 +2921,23 @@ def main():
             dated_tree.write(outfile=dated_nwk, format=1)
             print(f"[OK] Dated tree written to {dated_nwk}")
             if method == "hard_dollo":
-                emergence_node = reconstruct_hard_dollo(
-                    dated_tree, output_tsv_path, output_folder,
-                    os.path.join(output_folder, "date.txt"), ott_to_csv,
-                    omic=args.omic
-                )
+                if is_cassette:
+                    # Le garde-fou ne s'applique QUE si la seed existe bien : un
+                    # seed_CAN.fasta introuvable est un probleme de chemin, pas une
+                    # seed eliminee, et ne doit pas faire echouer la datation.
+                    _anchors = _query_anchor_genus(output_folder)
+                    if True:
+                        emergence_node = reconstruct_hard_dollo(
+                            dated_tree, output_tsv_path, output_folder,
+                            os.path.join(output_folder, "date.txt"), ott_to_csv,
+                            omic=args.omic, anchor_genera=_anchors
+                        )
+                else:
+                    emergence_node = reconstruct_hard_dollo_mex(
+                        dated_tree, output_tsv_path, output_folder,
+                        os.path.join(output_folder, "date.txt"), ott_to_csv,
+                        omic=args.omic
+                    )
             else:
                 emergence_node = reconstruct_pastml(
                     dated_tree, output_tsv_path, output_folder,
@@ -2424,55 +2952,59 @@ def main():
         else:
             reconstruct_fitch_parsimony(final_nwk, output_tsv_path, output_folder, method="DELTRAN")
             emergence_node = detect_ancestral_and_emergence(tree_file, ott_to_csv, os.path.join(output_folder, "date.txt"))
-        png_path = os.path.join(output_folder, "annotated_tree.png")
-        svg_path = os.path.join(output_folder, "annotated_tree.svg")
-        png_ok = False
-        try:
-            # emergence_node peut être un nom unique (cassette/hard_dollo/pastml)
-            # ou une liste de noms (MEX fitch : une émergence par forme).
-            if isinstance(emergence_node, (list, tuple)):
-                _emerg_names = list(emergence_node) or None
-            else:
-                _emerg_names = [emergence_node] if emergence_node else None
-            render_annotated_tree(
-                tree_file,
-                png_path,
-                emergence_node_names=_emerg_names
-            )
-            png_ok = True
-        except Exception as e:
-            print(f"[WARN] PNG render failed: {e}")
-        # Build SVG by embedding PNG as base64 — guarantees identical appearance, no PIL needed
-        if png_ok:
+        # Ancien rendu circulaire ETE3 complet (annotated_tree.png/svg) : OFF par
+        # défaut (trop lourd). La représentation simplifiée est produite en aval
+        # par make_simple_trees_asis. Réactivable avec --render-full-tree.
+        if args.render_full_tree:
+            png_path = os.path.join(output_folder, "annotated_tree.png")
+            svg_path = os.path.join(output_folder, "annotated_tree.svg")
+            png_ok = False
             try:
-                import base64
-                import struct
-                with open(png_path, "rb") as fh:
-                    raw = fh.read()
-                # PNG IHDR: bytes 16-20 = width, 20-24 = height (big-endian uint32)
-                w = struct.unpack(">I", raw[16:20])[0]
-                h = struct.unpack(">I", raw[20:24])[0]
-                b64 = base64.b64encode(raw).decode()
-                svg_content = (
-                    f'<svg xmlns="http://www.w3.org/2000/svg" '
-                    f'width="{w}" height="{h}">\n'
-                    f'  <image href="data:image/png;base64,{b64}" '
-                    f'width="{w}" height="{h}"/>\n'
-                    f'</svg>\n'
-                )
-                with open(svg_path, "w") as fh:
-                    fh.write(svg_content)
-            except Exception as e:
-                print(f"[WARN] SVG from PNG failed: {e}")
-        else:
-            try:
+                # emergence_node peut être un nom unique (cassette/hard_dollo/pastml)
+                # ou une liste de noms (MEX fitch : une émergence par forme).
+                if isinstance(emergence_node, (list, tuple)):
+                    _emerg_names = list(emergence_node) or None
+                else:
+                    _emerg_names = [emergence_node] if emergence_node else None
                 render_annotated_tree(
                     tree_file,
-                    svg_path,
-                    emergence_node_names=[emergence_node] if emergence_node else None
+                    png_path,
+                    emergence_node_names=_emerg_names
                 )
+                png_ok = True
             except Exception as e:
-                print(f"[WARN] SVG render failed: {e}")
+                print(f"[WARN] PNG render failed: {e}")
+            # Build SVG by embedding PNG as base64 — guarantees identical appearance, no PIL needed
+            if png_ok:
+                try:
+                    import base64
+                    import struct
+                    with open(png_path, "rb") as fh:
+                        raw = fh.read()
+                    # PNG IHDR: bytes 16-20 = width, 20-24 = height (big-endian uint32)
+                    w = struct.unpack(">I", raw[16:20])[0]
+                    h = struct.unpack(">I", raw[20:24])[0]
+                    b64 = base64.b64encode(raw).decode()
+                    svg_content = (
+                        f'<svg xmlns="http://www.w3.org/2000/svg" '
+                        f'width="{w}" height="{h}">\n'
+                        f'  <image href="data:image/png;base64,{b64}" '
+                        f'width="{w}" height="{h}"/>\n'
+                        f'</svg>\n'
+                    )
+                    with open(svg_path, "w") as fh:
+                        fh.write(svg_content)
+                except Exception as e:
+                    print(f"[WARN] SVG from PNG failed: {e}")
+            else:
+                try:
+                    render_annotated_tree(
+                        tree_file,
+                        svg_path,
+                        emergence_node_names=[emergence_node] if emergence_node else None
+                    )
+                except Exception as e:
+                    print(f"[WARN] SVG render failed: {e}")
 
     
    

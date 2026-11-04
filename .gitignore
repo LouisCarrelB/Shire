@@ -22,3 +22,6 @@ site/
 
 # OS
 .DS_Store
+
+#.MD doc
+BUILD_TREE_FROM_LINEAGES.md

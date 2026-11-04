@@ -7,6 +7,7 @@ and generate coverage-style plots coloured by bit/residue values.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import re
 import tempfile
@@ -79,14 +80,15 @@ def _extract_header_metrics(description: str) -> Dict[str, str]:
 
 
 def _append_metric_annotations(annotations: List[str], entry: Optional[EntryInfo], prefix: str) -> None:
-    if not entry or not entry.header_metrics:
+    if not entry:
         return
-    metrics = entry.header_metrics
+    metrics = entry.header_metrics or {}
+    # Evalue_{CAN,ALT} (e-value de recrutement du a3m) retiré : trompeur (souvent
+    # >1) et confondu avec l'e-value du filtre (hmmsearch vs seed). On ne garde que
+    # bit_{prefix} / bit_res_{prefix}.
     mapping = (
         ("bit", f"bit_{prefix}"),
         ("bit_res", f"bit_res_{prefix}"),
-        ("evalue", f"Evalue_{prefix}"),
-        ("evalue_non_hmm", f"Evalue_non_hmm_{prefix}"),
     )
     for key, label in mapping:
         val = metrics.get(key)
@@ -141,7 +143,7 @@ def load_msa_info(msa_path: Path) -> Dict[str, EntryInfo]:
     info_map: Dict[str, EntryInfo] = {}
     for record in SeqIO.parse(msa_path, "fasta"):
         entry = extract_entry_info(record)
-        info_map[record.id] = entry
+        info_map.setdefault(record.id, entry)   # garder-premier: pas d'écrasement si id répété
         base = _base_id(record.id)
         info_map.setdefault(base, entry)
 
@@ -168,43 +170,60 @@ def annotate_a3m(
     can_info: Dict[str, EntryInfo],
     alt_info: Dict[str, EntryInfo],
 ) -> None:
+    def _uid(seq_lines: List[str]) -> str:
+        s = "".join(seq_lines).replace("\n", "").replace("-", "").upper()
+        return hashlib.sha1(s.encode()).hexdigest()[:8]
+
+    def _flush(out, seq_id, original_desc, seq_lines):
+        """Annote et écrit un record (header + séquence) une fois sa séquence lue."""
+        if seq_id is None:
+            return
+        annotations = []
+        base_id = _base_id(seq_id)
+        can_entry = can_info.get(seq_id) or can_info.get(base_id)
+        alt_entry = alt_info.get(seq_id) or alt_info.get(base_id)
+
+        if can_entry and alt_entry:
+            annotations.append("status=BOTH")
+        elif can_entry:
+            annotations.append("status=CAN")
+        elif alt_entry:
+            annotations.append("status=ALT")
+        if alt_entry and alt_entry.alt_label:
+            annotations.append(f"alt_label={alt_entry.alt_label}")
+
+        # Evalue_{CAN,ALT} (e-value de recrutement) reste retiree : trompeuse.
+        # En revanche bit_{prefix} / bit_res_{prefix} sont REQUIS : c'est ce que lit
+        # _extract_bitres pour tracer MSA1_plot.png / MSA2_plot.png, donc les
+        # profile_a3m_to_event.png. Sans eux le plot sort vide, sans message.
+        # En mode cassette, reorganize_outputs les renomme en *_PRESENCE/*_ABSENCE.
+        _append_metric_annotations(annotations, can_entry, "CAN")
+        _append_metric_annotations(annotations, alt_entry, "ALT")
+
+        # uid unique par séquence -> chaque record reste retrouvable même si son
+        # id est répété (id INCHANGÉ, séquence différente -> uid différent).
+        annotations.append(f"uid={_uid(seq_lines)}")
+
+        new_desc = " ".join(filter(None, [original_desc.strip(), " ".join(annotations)])).strip()
+        out.write(f">{seq_id} {new_desc}\n" if new_desc else f">{seq_id}\n")
+        for sl in seq_lines:
+            out.write(sl)
+
     with a3m_path.open() as inp, out_path.open("w") as out:
+        seq_id = None
+        original_desc = ""
+        seq_lines: List[str] = []
         for line in inp:
-            if not line.startswith(">"):
-                out.write(line)
-                continue
-
-            header = line.rstrip("\n")
-            parts = header[1:].split(None, 1)
-            seq_id = parts[0]
-            original_desc = parts[1] if len(parts) > 1 else ""
-
-            annotations = []
-            base_id = _base_id(seq_id)
-
-            can_entry = can_info.get(seq_id) or can_info.get(base_id)
-            alt_entry = alt_info.get(seq_id) or alt_info.get(base_id)
-
-            if can_entry and alt_entry:
-                annotations.append("status=BOTH")
-            elif can_entry:
-                annotations.append("status=CAN")
-            elif alt_entry:
-                annotations.append("status=ALT")
-            if alt_entry and alt_entry.alt_label:
-                annotations.append(f"alt_label={alt_entry.alt_label}")
-
-            if can_entry:
-                _append_metric_annotations(annotations, can_entry, "CAN")
-            if alt_entry:
-                _append_metric_annotations(annotations, alt_entry, "ALT")
-
-            new_desc = " ".join(filter(None, [original_desc.strip(), " ".join(annotations)]))
-            new_desc = new_desc.strip()
-            if new_desc:
-                out.write(f">{seq_id} {new_desc}\n")
+            if line.startswith(">"):
+                _flush(out, seq_id, original_desc, seq_lines)
+                header = line.rstrip("\n")
+                parts = header[1:].split(None, 1)
+                seq_id = parts[0]
+                original_desc = parts[1] if len(parts) > 1 else ""
+                seq_lines = []
             else:
-                out.write(f">{seq_id}\n")
+                seq_lines.append(line)
+        _flush(out, seq_id, original_desc, seq_lines)
 
 
 BIT_CAN_RE = re.compile(r"bit_res_CAN=([-\d.+Ee]+)")

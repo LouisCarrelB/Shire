@@ -56,6 +56,36 @@ def run_pipeline(args: argparse.Namespace) -> int:
     if args.msa_input_path:
         cmd.extend(["--msa_input_path", str(args.msa_input_path.resolve())])
 
+    if args.filter_evalue is not None:
+        cmd.extend(["--filter_evalue", str(args.filter_evalue)])
+
+    # Assignation CAN/ALT du pool (mut_exclusive) : vote (defaut) ou softmax.
+    if args.assign is not None:
+        cmd.extend(["--assign", str(args.assign)])
+    for opt, val in (("--vote_kl_thr", args.vote_kl_thr),
+                     ("--vote_floor", args.vote_floor),
+                     ("--vote_mincov", args.vote_mincov),
+                     ("--vote_min_agree", args.vote_min_agree),
+                     ("--vote_agree_frac", args.vote_agree_frac),
+                     ):
+        if val is not None:
+            cmd.extend([opt, str(val)])
+    if args.filter_bit is not None:
+        cmd.extend(["--filter_bit", str(args.filter_bit)])
+    if args.filter_bit_res is not None:
+        cmd.extend(["--filter_bit_res", str(args.filter_bit_res)])
+    if args.all_path_and_filter:
+        cmd.append("--all_path_and_filter")
+    elif args.all_path:
+        cmd.append("--all_path")
+    if args.lvl_filter_del is not None:
+        cmd.extend(["--lvl_filter_del", str(args.lvl_filter_del)])
+
+    if args.timetree_dir:
+        cmd.extend(["--timetree_dir", str(args.timetree_dir.resolve())])
+    if args.reconstruction_method:
+        cmd.extend(["--reconstruction_method", args.reconstruction_method])
+
     if args.profile:
         cmd.extend(["-profile", args.profile])
 
@@ -119,6 +149,56 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable non-critical step ANNOTATE_A3M",
     )
     run_parser.add_argument("--work-dir", type=Path, default=None, help="Set NXF_WORK directory")
+    run_parser.add_argument(
+        "--assign", choices=["vote", "softmax"], default=None,
+        help="Assignation CAN/ALT du pool en mut_exclusive (defaut pipeline: vote).",
+    )
+    run_parser.add_argument("--vote-kl-thr", dest="vote_kl_thr", type=float, default=None,
+                            help="Vote : poids KL minimal d'une colonne discriminante.")
+    run_parser.add_argument("--vote-floor", dest="vote_floor", type=float, default=None,
+                            help="Vote : frequence minimale du residu pour lire une colonne.")
+    run_parser.add_argument("--vote-mincov", dest="vote_mincov", type=float, default=None,
+                            help="Vote : fraction minimale de D que la sequence doit lire.")
+    run_parser.add_argument("--vote-min-agree", dest="vote_min_agree", type=int, default=None,
+                            help="Vote : plancher absolu de l'ecart de voix.")
+    run_parser.add_argument("--vote-agree-frac", dest="vote_agree_frac", type=float, default=None,
+                            help="Vote : part adaptative de l'ecart exige.")
+    run_parser.add_argument(
+        "--filter-evalue", type=float, default=None,
+        help="E-value threshold for alignment filtering (default: 0.01 from config)",
+    )
+    run_parser.add_argument(
+        "--filter-bit", type=float, default=None,
+        help="Bitscore threshold for alignment filtering",
+    )
+    run_parser.add_argument(
+        "--filter-bit-res", type=float, default=None,
+        help="Per-residue bitscore threshold for alignment filtering",
+    )
+    run_parser.add_argument(
+        "--all-path", action="store_true",
+        help="Keep all paths (no filtering)",
+    )
+    run_parser.add_argument(
+        "--all-path-and-filter", action="store_true",
+        help="Keep all paths with filtering",
+    )
+    run_parser.add_argument(
+        "--lvl-filter-del", type=int, choices=[0, 1, 2], default=None,
+        help="Alt deletion filtering level: 2=M_M only, 1=exclude G_G, 0=all (default: 2 from config)",
+    )
+    run_parser.add_argument(
+        "--timetree-dir",
+        type=Path,
+        default=None,
+        help="Root TimeTree directory (Time_tree/*.nwk + ncbi_taxonomy/names.dmp). Enables hard_dollo/pastml.",
+    )
+    run_parser.add_argument(
+        "--reconstruction-method",
+        choices=["sankoff", "hard_dollo", "pastml", "fitch"],
+        default=None,
+        help="Ancestral reconstruction method (default: sankoff for cassette, fitch for mut_exclusive)",
+    )
     run_parser.add_argument(
         "--nextflow-args",
         default="",

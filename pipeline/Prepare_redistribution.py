@@ -15,7 +15,9 @@ from Bio.Align import substitution_matrices
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 
-from Alignement_ESG import generate_hmmer
+from Alignement_ESG import generate_hmmer, place_insertions_in_holes
+from query_vs_query import query_vs_query
+import tempfile
 
 
 
@@ -74,11 +76,12 @@ def clean_msa(input_file, gap_threshold=1.0, reference_id=None, format="fasta", 
 
     return new_alignment
 
+
 def align_sequences_with_mafft(input_fasta, output_fasta):
     """
     Aligne les séquences en utilisant MAFFT.
     """
-    #cmd = f"mafft --6merpair --op 10 --ep 1 {input_fasta} > {output_fasta}"
+   
 
     cmd = f"mafft --6merpair {input_fasta} > {output_fasta}"
     subprocess.run(cmd, shell=True, check=True)
@@ -147,14 +150,86 @@ def align_mafft_seed(seed_raw_can,seed_raw_alt,seed_can_fasta_path,seed_alt_fast
         _fallback_copy_raw_seed(f"MAFFT seed alignment failed: {exc}")
         return
         
+def _mafft_auto(records):
+    """Ré-aligne un jeu de séquences (dégappées) avec MAFFT --auto."""
+    rr = [SeqRecord(Seq(str(r.seq).replace('-', '').upper()), id=r.id, description="")
+          for r in records]
+    with tempfile.NamedTemporaryFile("w", suffix=".fa", delete=False) as f:
+        SeqIO.write(rr, f, "fasta"); inp = f.name
+    outp = inp + ".aln"
+    subprocess.run(f"mafft --auto --anysymbol {inp} > {outp}",
+                   shell=True, check=True, stderr=subprocess.DEVNULL)
+    al = list(SeqIO.parse(outp, "fasta")); os.remove(inp); os.remove(outp)
+    return al
+
+
+def align_qvq_seed(seed_raw_can, seed_raw_alt, seed_can_fasta_path, seed_alt_fasta_path,
+                   base_path, can_gene, alt_gene, seed_aligned, seed_aligned_hmm):
+    """Harmonisation query-vs-query (qvq) — remplace l'alignement conjoint MAFFT --6merpair.
+
+    Chaque chemin (CAN / ALT) est aligné INDÉPENDAMMENT (MAFFT --auto), puis les deux cadres
+    sont recollés uniquement via leurs séquences query humaines (Needleman-Wunsch global,
+    BLOSUM62, end-gaps pénalisés). L'alignement interne de chaque chemin n'est jamais forcé
+    contre l'autre -> les flancs constitutifs partagés restent en registre (cf. benchmark
+    alignement, Supp. Fig. : registre des ancres 100% vs 96% pour --6merpair)."""
+    def _fallback_copy_raw_seed(reason):
+        print(f"[WARN] {reason}")
+        print("[WARN] Fallback: copy raw seed files without re-alignment.")
+        shutil.copy(seed_raw_can, seed_can_fasta_path)
+        shutil.copy(seed_raw_alt, seed_alt_fasta_path)
+
+    try:
+        print("Alignement seed with query-vs-query (qvq)")
+
+        # tronque chaque seed à l'empan de sa query (comme le chemin --6merpair)
+        clean_can = clean_msa(seed_raw_can, reference_id=can_gene, format="fasta")
+        clean_alt = clean_msa(seed_raw_alt, reference_id=alt_gene, format="fasta")
+
+        # ré-aligne chaque chemin indépendamment
+        cm = _mafft_auto(clean_can)
+        am = _mafft_auto(clean_alt)
+
+        # recolle les deux cadres via les queries humaines (NW global)
+        can_pairs, alt_pairs = query_vs_query(cm, am, can_gene, alt_gene)
+        can_aligned = [SeqRecord(Seq(s), id=i, description="") for i, s in can_pairs]
+        alt_aligned = [SeqRecord(Seq(s), id=i, description="") for i, s in alt_pairs]
+
+        if not can_aligned or not alt_aligned:
+            raise ValueError("qvq output vide pour CAN ou ALT.")
+
+        with open(seed_can_fasta_path, "w") as h:
+            SeqIO.write(can_aligned, h, "fasta")
+        with open(seed_alt_fasta_path, "w") as h:
+            SeqIO.write(alt_aligned, h, "fasta")
+
+        # cadre commun -> concatène les deux MSA pour le HMM unifié
+        unified = ([SeqRecord(r.seq, id=r.id + "_can", description="") for r in can_aligned]
+                   + [SeqRecord(r.seq, id=r.id + "_alt", description="") for r in alt_aligned])
+        with open(seed_aligned, "w") as h:
+            SeqIO.write(unified, h, "fasta")
+
+        try:
+            generate_hmmer(seed_aligned, seed_aligned_hmm)
+        except Exception as exc:
+            print(f"[WARN] Failed to build unified seed HMM: {exc}")
+
+        return
+    except Exception as exc:
+        _fallback_copy_raw_seed(f"qvq seed alignment failed: {exc}")
+        return
+
+
 def align_to_query(ori_input, query_record):
     """
     Réaligne les séquences ori à la séquence query alignée,
     en insérant les gaps aux bons endroits selon des règles précises.
 
-    - Les insertions en minuscules ne comblent que les gaps internes.
-    - Jusqu’à 3 lettres max sont insérées dans une zone de gap.
+    - Les insertions en minuscules ne comblent que les trous internes du modèle.
+    - On loge au plus `gap_len` insertions par zone de gap (largeur du trou).
     - Les surplus sont supprimés et comptés dans "miss_inser".
+
+    Le placement est délégué à Alignement_ESG.place_insertions_in_holes
+    (logique partagée avec le chemin cassette).
 
     Args:
         ori_input (str or list): Fichier FASTA ou liste de SeqRecord.
@@ -172,54 +247,10 @@ def align_to_query(ori_input, query_record):
     aligned_oris = []
 
     for ori in ori_records:
-        ori_seq = str(ori.seq)
-        aligned_seq = []
-        miss_insertions = 0
-        ori_index = 0
-        q_index = 0
-
-        while q_index < len(aligned_query):
-            if aligned_query[q_index] != '-':
-                # On saute les éventuelles insertions avant l'AA
-                while ori_index < len(ori_seq) and ori_seq[ori_index].islower():
-                    miss_insertions += 1
-                    ori_index += 1
-
-                if ori_index < len(ori_seq):
-                    aligned_seq.append(ori_seq[ori_index])
-                    ori_index += 1
-                else:
-                    aligned_seq.append('-')
-                q_index += 1
-
-            else:
-                # Zone de gaps dans la query : on compte leur longueur
-                gap_start = q_index
-                while q_index < len(aligned_query) and aligned_query[q_index] == '-':
-                    q_index += 1
-                gap_len = q_index - gap_start
-
-                inserted = []
-                while ori_index < len(ori_seq) and ori_seq[ori_index].islower():
-                    inserted.append(ori_seq[ori_index])
-                    ori_index += 1
-
-                if len(inserted) <= gap_len:
-                    # On met les insertions + des '-' si besoin
-                    aligned_seq.extend(inserted)
-                    aligned_seq.extend(['-'] * (gap_len - len(inserted)))
-                else:
-                    # Trop d'inserts → on en garde que les premiers
-                    aligned_seq.extend(inserted[:gap_len])
-                    miss_insertions += len(inserted) - gap_len
-
-        # Padding éventuel
-        if len(aligned_seq) < len(aligned_query):
-            aligned_seq += ['-'] * (len(aligned_query) - len(aligned_seq))
-
+        aligned_str, miss_insertions = place_insertions_in_holes(aligned_query, str(ori.seq))
         aligned_oris.append(
             SeqRecord(
-                Seq("".join(aligned_seq)),
+                Seq(aligned_str),
                 id=ori.id,
                 description=ori.description + f" miss_inser={miss_insertions}"
             )
@@ -335,7 +366,9 @@ if __name__ == '__main__':
 
 
 
-    align_mafft_seed(seed_raw_can,seed_raw_alt,seed_can_fasta_path,seed_alt_fasta_path,base_path,can_gene,alt_gene,seed_unified_aligned, seed_unified_aligned_hmm)
+    # harmonisation des seeds : qvq (query-vs-query) remplace MAFFT --6merpair.
+    # pour revenir à l'ancien comportement, rappeler align_mafft_seed(...) à la place.
+    align_qvq_seed(seed_raw_can,seed_raw_alt,seed_can_fasta_path,seed_alt_fasta_path,base_path,can_gene,alt_gene,seed_unified_aligned, seed_unified_aligned_hmm)
 
     main_align_big_msa(can_ori=can_fasta_path,
         alt_ori=alt_fasta_path,

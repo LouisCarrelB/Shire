@@ -208,81 +208,52 @@ def extract_region_with_insertions(seq, start, end):
     return region.upper()
 
 
-def align_to_query(seq_model, seq_query, start, end):
+def place_insertions_in_holes(model, region):
     """
-    Même logique que take_out_dupli(seq)[start-1:end], puis align_sequences_gaps,
-    tout en calculant la pénalité d’insertions.
+    Loge les insertions (caractères minuscules de `region`) dans les trous ('-')
+    de `model`, de gauche à droite. Logique partagée par le chemin MEX
+    (Prepare_redistribution.align_to_query) et le chemin cassette (adding_sequences).
 
-    - On compte pour start/end TOUTES les positions conservées par take_out_dupli
-      (i.e. majuscules ET '-').
-    - On extrait ce segment brut, on y compte & gère les insertions exactly comme avant.
-    - On projette enfin sur le pattern de gaps du modèle.
+    - Une insertion ne comble qu'un trou interne du modèle ; si elle déborde
+      (plus d'insertions que la largeur du trou, ou pas de trou du tout), le
+      surplus est jeté et compté dans `miss`.
+    - Les caractères sont ajoutés tels quels (casse préservée), afin de reproduire
+      à l'identique le comportement MEX existant.
+
+    Args:
+        model (str|Seq): ligne de référence alignée ('-' = trou).
+        region (str|Seq): région extraite (MAJ = match, '-' = délétion,
+                          minuscules = insertions).
+
+    Returns:
+        (str, int): séquence projetée (longueur == len(model)) et nombre
+                    d'insertions non logées (miss_inser).
     """
-
-    model = str(seq_model)
-    raw   = str(seq_query)
-
-    # 1) Construire pos_idxs comme dans take_out_dupli : majuscules ET gaps
-    pos_idxs = [i for i, c in enumerate(raw) if c.isupper() or c == '-']
-    npos     = len(pos_idxs)
-
-    # 2) Gérer start hors-limite
-    if start < 1 or start > npos:
-        return Seq('-' * len(model)), npos
-
-    # 3) Clamp end sur [1..npos]
-    end_eff = min(end, npos)
-    if end > npos:
-        warnings.warn(f"end={end} clampé à {npos} (positions disponibles)")
-
-    # 4) Convertir en indices raw
-    i0, i1 = pos_idxs[start-1], pos_idxs[end_eff-1]
-
-    # 5) Extraction brute + compter insertions (minuscules)
-    seg  = raw[i0:i1+1]
-    ins0 = sum(1 for c in seg if c.islower())
-
-    # 6) Calculer les gaps internes du modèle (exclure gaps d’extrémité)
-    first_aa = next(i for i, c in enumerate(model) if c != '-')
-    last_aa  = len(model) - 1 - next(i for i, c in enumerate(reversed(model)) if c != '-')
-    int_gaps = model[first_aa:last_aa+1].count('-')
-
-    # 7) Autoriser trailing insertions SI ins0 ≤ int_gaps
-    total_ins = ins0
-    if ins0 <= int_gaps and int_gaps > 0:
-        allowed = int_gaps - ins0
-        j = i1 + 1
-        while j < len(raw) and raw[j].islower() and allowed > 0:
-            seg += raw[j]
-            total_ins += 1
-            allowed  -= 1
-            j        += 1
-
-    # 8) Pénalité = insertions en excès
-    penalty = max(0, ins0 - int_gaps)
-
-    # 9) Construire region selon budget
-    if ins0 <= int_gaps:
-        # on peut tout garder (minuscules→MAJ), gaps inchangés
-        region = ''.join(c.upper() if c.isalpha() else '-' for c in seg)
-    else:
-        # trop d’insertions ou int_gaps=0 → on jette les minuscules
-        region = ''.join(c for c in seg if c.isupper() or c == '-')
-
-    # 10) Projection sur la structure de gaps du modèle
-    aligned = []
-    idx     = 0
-    for m in model:
-        if m == '-':
-            aligned.append('-')
-        else:
-            if idx < len(region):
-                aligned.append(region[idx])
-                idx += 1
+    model, region = str(model), str(region)
+    out, ri, miss, i = [], 0, 0, 0
+    while i < len(model):
+        if model[i] != '-':                         # position match
+            while ri < len(region) and region[ri].islower():
+                miss += 1; ri += 1                  # insertion hors trou -> jetée + comptée
+            if ri < len(region):
+                out.append(region[ri]); ri += 1
             else:
-                aligned.append('-')
-
-    return Seq(''.join(aligned)), penalty
+                out.append('-')
+            i += 1
+        else:                                        # zone de trous -> on y loge les insertions
+            g0 = i
+            while i < len(model) and model[i] == '-':
+                i += 1
+            gap_len = i - g0
+            ins = []
+            while ri < len(region) and region[ri].islower():
+                ins.append(region[ri]); ri += 1
+            if len(ins) <= gap_len:
+                out += ins + ['-'] * (gap_len - len(ins))
+            else:
+                out += ins[:gap_len]
+                miss += len(ins) - gap_len
+    return ''.join(out), miss
 
 
 def extract_raw_region_with_insertions(seq_query, start, end):
@@ -507,6 +478,7 @@ def adding_sequences(
     exon_start_not_extand=None,
     exon_end_not_extand=None,
     sequences_not_extanded=None,
+    keep_insertions=False,
 ):
     if cassette:
         first_sequence_msa = None
@@ -533,8 +505,12 @@ def adding_sequences(
             selected_sequence_with_gaps, n_ins = extract_raw_region_with_insertions(
                 sequence_a3m.seq, exon_start, exon_end
             )
-            selected_sequence = take_out_dupli(sequence_a3m.seq)[exon_start - 1:exon_end]
-            selected_sequence = align_sequences_gaps(first_sequence_msa, selected_sequence)
+            # On loge les insertions dans les trous de la référence (comme MEX) au lieu
+            # de les jeter : miss = surplus réellement non logé (= nouveau miss_inser).
+            projected, miss = place_insertions_in_holes(
+                first_sequence_msa, selected_sequence_with_gaps
+            )
+            selected_sequence = Seq(projected.upper())
 
             if exon_start_not_extand is not None and exon_end_not_extand is not None:
                 selected_sequence_del = take_out_dupli(sequence_a3m.seq)[
@@ -554,7 +530,7 @@ def adding_sequences(
                         id=sequence_a3m.id,
                         description=sequence_a3m.description
                         + f" insertions={n_ins}"
-                        + f" miss_inser={n_ins}",
+                        + f" miss_inser={miss}",
                     )
                     selected_record_full = SeqRecord(
                         selected_sequence_with_gaps,
@@ -624,26 +600,30 @@ def adding_sequences(
             break
 
     for sequence_a3m in sequences_a3m:
-        selected_sequence,n_ins = extract_raw_region_with_insertions(sequence_a3m.seq, exon_start, exon_end)
+        region_with_ins, n_ins = extract_raw_region_with_insertions(sequence_a3m.seq, exon_start, exon_end)
         selected_sequence = take_out_dupli(sequence_a3m.seq)[exon_start - 1:exon_end]
         selected_sequence = align_sequences_gaps(first_sequence_msa, selected_sequence)
+        # keep_insertions (MEX event): on stocke la région query-relative AVEC les insertions
+        # minuscules, pour que align_to_query (REDISTRIB, post-MAFFT) puisse les loger dans les
+        # trous de la query. La décision d'appartenance (% gaps) reste sur la version projetée.
+        record_seq = region_with_ins if keep_insertions else selected_sequence
         if len(selected_sequence) > 0:
             percentage_gap = (selected_sequence.count("-") / len(selected_sequence)) * 100
             if percentage_gap <= GAP:
-                
+
                 # If an hmm profile is provided, use it to calculate the e-value
                 #calculate from HMM
                 if hmm_profile_seed is None:
                     # Use only the query sequence for identity
                     e_val = compute_e_value_for_Ensembl(selected_sequence, sequences_msa)
                     selected_record = SeqRecord(
-                        selected_sequence,
+                        record_seq,
                         id=sequence_a3m.id,
                         description=sequence_a3m.description + f" Evalue={e_val}" + f" insertions={n_ins}",
                     )
                 else:
                     selected_record = SeqRecord(
-                        selected_sequence,
+                        record_seq,
                         id=sequence_a3m.id,
                         description=sequence_a3m.description + f" insertions={n_ins}",
                     )
@@ -856,6 +836,18 @@ def cut_concatenated_fasta(input_fasta,
     region_start_res = max(1, residues_before + 1 - cut_extand)
     region_end_res = min(total_res, residues_before + region_residues + cut_extand)
 
+    # Record the residues actually added on each side (may be < cut_extand at the
+    # start/stop boundaries of terminal events) -> picked up by reorganize_outputs.
+    left_added = (residues_before + 1) - region_start_res
+    right_added = region_end_res - (residues_before + region_residues)
+    try:
+        with open(os.path.join(os.path.dirname(input_fasta), "flank_info.txt"), "w") as _fh:
+            _fh.write(f"exon_len\t{region_residues}\n")
+            _fh.write(f"left_added\t{left_added}\n")
+            _fh.write(f"right_added\t{right_added}\n")
+    except OSError:
+        pass
+
     if region_start_res > region_end_res:
         return
 
@@ -954,11 +946,16 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
                     default=0,
                 )
 
-    if neighbor_groups["donor"] == "start" :
+    donor_absent   = not neighbor_groups["donor"]   or neighbor_groups["donor"]   == ['start']
+    acceptor_absent = not neighbor_groups["acceptor"] or neighbor_groups["acceptor"] == ['stop']
+
+    if donor_absent and acceptor_absent:
+        extended_exons = exons_id_red
+    elif donor_absent:
         extended_exons = exons_id_red + neighbor_groups["acceptor"]
-    elif neighbor_groups["acceptor"] == "stop" :
+    elif acceptor_absent:
         extended_exons = neighbor_groups["donor"] + exons_id_red
-    else :
+    else:
         extended_exons = neighbor_groups["donor"] + exons_id_red + neighbor_groups["acceptor"]
 
     #Supprime 'start' and 'stop' si présent
@@ -1036,9 +1033,20 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
                 gap_sequence_threshold=filter_gap_threshold,
             )
 
+            # Même trim que la branche cassette : on coupe la région étendue (voisins servant à
+            # l'alignement) pour ne garder que l'exon différentiel nu +/- cut_extand (3+3).
+            # Les cas limites (bords start/stop) sont bornés -> on ajoute le max disponible.
+            if extand:
+                cut_concatenated_fasta(output_fasta, exons_id_red_not_extand, exons_id_red,
+                                       exon_coordinates_transcript, query_gene_id, cut_extand)
+                exon_start_init = clamp_position(
+                    exon_coordinates_transcript[exons_id_red_not_extand[0]]['start'] - cut_extand, max_protein_len)
+                exon_end_final = clamp_position(
+                    exon_coordinates_transcript[exons_id_red_not_extand[-1]]['end'] + cut_extand, max_protein_len)
+            else:
+                exon_end_final = exon_coordinates_transcript[exons_id_red[-1]]['end']
             sequences_msa = list(SeqIO.parse(output_fasta, "fasta"))
-            exon_end_final = exon_coordinates_transcript[exons_id_red[-1]]['end']
-            # Créer le profile HMM qui servira dans l'alignement des événements et aussi à choisir une séquence de comparaison 
+            # Créer le profile HMM qui servira dans l'alignement des événements et aussi à choisir une séquence de comparaison
             if path_type == "CAN" : 
                 print("generate profil CAN")
                 generate_hmmer(output_fasta, os.path.join(nouveau_repertoire_msa_red, "can_seed_hmmer.hmm"))
@@ -1064,10 +1072,12 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
             exon_start_init = exon_start_init + epsilon # Décalage expérimental SRC protein for FYN
             exon_end_final = exon_end_final + epsilon # Décalage expérimental SRC protein for FYN
 
-            adding_sequences(sequences_a3m,sequences_msa , 
-                            exon_start_init, exon_end_final, GAP, IDENTITY, big_msa_event, 
-                             nbr_seq, query_gene_id)
-            generate_hmm_profile(big_msa_event, event_hmm)
+            adding_sequences(sequences_a3m,sequences_msa ,
+                            exon_start_init, exon_end_final, GAP, IDENTITY, big_msa_event,
+                             nbr_seq, query_gene_id, keep_insertions=True)
+            # event.hmm (construit sur msa_s_exon_EVENT) n'est utilisé nulle part en aval ; et
+            # msa_s_exon_EVENT contient désormais des insertions (ragged a3m) -> hhmake planterait.
+            # On retire donc cette génération morte. Le HMM de scoring MEX reste celui des seeds.
 
 
         #### CASSETTE EVENT ####
@@ -1172,9 +1182,9 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
 
     #Donor and Acceptor computing 
     # concate and align donor and acceptor
-    if neighbor_groups["donor"] == ['start'] :
-        print("No donor neighboor to concat")
-    else : 
+    if donor_absent:
+        print("No donor neighbour to concat (absent or start only)")
+    else :
         # Remove start from donor if present
         if 'start' in neighbor_groups["donor"]:
             neighbor_groups["donor"].remove('start')
@@ -1198,8 +1208,8 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
         print(exon_start_init_donor, exon_end_init_donor)
         adding_sequences(sequences_a3m, list(SeqIO.parse(concat_donor_fasta, "fasta")), exon_start_init_donor, exon_end_init_donor, GAP, IDENTITY, os.path.join(nouveau_repertoire,"exons_msa_increased","msa_s_exon_donor.fasta"), nbr_seq, query_gene_id,hmm_donor)
 
-    if neighbor_groups["acceptor"] == ['stop'] :
-        print("No acceptor neighboor to concat")
+    if acceptor_absent:
+        print("No acceptor neighbour to concat (absent or stop only)")
     else :
         # Remove stop from acceptor if present
         if 'stop' in neighbor_groups["acceptor"]:
@@ -1376,6 +1386,12 @@ def create_concatenated_fasta_seed(msa_dir, exon_ids, output_fasta):
         filename = os.path.join(msa_dir, f"msa_s_exon_{exon_id}.fasta")
         if not os.path.isfile(filename):
             print(f"Missing MSA for exon {exon_id}: {filename}")
+            continue
+        # s-exon de longueur nulle (S_exon_Sequence vide) : thoraxe ecrit un MSA vide.
+        # Meme traitement que le fichier absent, sinon AlignIO.read leve
+        # "No records found in handle" et l'alignement du label entier echoue.
+        if os.path.getsize(filename) == 0:
+            print(f"Empty MSA for exon {exon_id} (zero-length s-exon): {filename}")
             continue
         file_names.append(filename)
 
@@ -1600,7 +1616,16 @@ def plot_msa_logo_with_gaps(msa_path, output):
         msa_path (str): Chemin vers le fichier MSA (format FASTA).
         output_dir (str): path de l'image générée.
     """
+    # Un MSA vide est un resultat possible, pas une erreur : aucune sequence ne
+    # survit au filtrage pour certains evenements (exons tres courts). Un logo est
+    # une illustration : son absence ne doit jamais interrompre le pipeline.
+    if not os.path.exists(msa_path) or os.path.getsize(msa_path) == 0:
+        print(f"[WARN] MSA absent ou vide, logo ignore : {msa_path}")
+        return
     alignment = list(AlignIO.read(msa_path, "fasta"))
+    if not alignment:
+        print(f"[WARN] MSA sans sequence, logo ignore : {msa_path}")
+        return
 
     amino_acids = 'ACDEFGHIKLMNPQRSTVWY'
     cmap = plt.cm.get_cmap('tab20', len(amino_acids))
@@ -1674,13 +1699,18 @@ def compute_group_neighbors(query_exon_paths, exons_id_red, exon_coordinates, mi
 
 
 
-def filter_deletion(long_protein):
+def filter_deletion(long_protein, lvl=2):
     """
     Utilise directement les colonnes 'donor' et 'acceptor' de long_protein
     (valeurs "M", "G", "X") pour labelliser les séquences.
-    Retourne {ID: "ALT_<donor>_<acceptor>"} en ignorant les lignes avec G/G.
+    Retourne (all_labels, filtered_labels) :
+      - all_labels     : {ID: label} pour toutes les séquences (y compris ALT_G_G)
+      - filtered_labels: {ID: label} filtré selon lvl
+          lvl=0 : tout garder
+          lvl=1 : exclure ALT_G_G (comportement historique)
+          lvl=2 : ne garder que ALT_M_M (défaut)
     """
-    filtered_ids = {}
+    all_labels = {}
 
     for idx, row in long_protein.iterrows():
         donor_state = row.get("donor", "X")
@@ -1691,12 +1721,35 @@ def filter_deletion(long_protein):
         if pd.isna(acceptor_state):
             acceptor_state = "X"
 
-        if donor_state == "G" and acceptor_state == "G":
-            continue
-
         label = f"ALT_{donor_state}_{acceptor_state}"
-        filtered_ids[idx] = label
-    return filtered_ids
+        all_labels[idx] = label
+
+    if lvl == 0:
+        filtered_labels = dict(all_labels)
+    elif lvl == 1:
+        filtered_labels = {k: v for k, v in all_labels.items() if v != "ALT_G_G"}
+    else:  # lvl == 2
+        filtered_labels = {k: v for k, v in all_labels.items() if v == "ALT_M_M"}
+
+    return all_labels, filtered_labels
+
+
+def annotate_raw_deletion_msa(all_labels, msa_deletion_raw_path, output_path):
+    """
+    Écrit une version annotée de msa_s_exon_deletion_raw.fasta avec les labels ALT
+    dans les headers (y compris ALT_G_G). Pas de filtrage, pas de gaps synthétiques.
+    """
+    records = list(SeqIO.parse(msa_deletion_raw_path, "fasta"))
+    annotated = []
+    for record in records:
+        label = all_labels.get(record.id)
+        if label:
+            rest = record.description[len(record.id):].strip()
+            new_desc = f"{label} {rest}".strip() if rest else label
+            record.description = f"{record.id} {new_desc}"
+            record.name = record.id
+        annotated.append(record)
+    SeqIO.write(annotated, output_path, "fasta")
 
 
 def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_txt_path, msa_deletion_path_output):
@@ -1748,26 +1801,22 @@ def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_tx
     # Pour diagnostic : afficher les colonnes disponibles
    
    
+    # Only the ALT genes (those that skip the exon) should populate seed_ALT.
+    # When the CSV row is found in the inverted orientation, thoraxe's CanonicalPathGenes
+    # corresponds to our ALT and vice versa.
     filtered_df = df[(df["CanonicalPath"] == canonical_path_value) & (df["AlternativePath"] == alternative_path_value)]
     if filtered_df.empty:
         filtered_df = df[(df["CanonicalPath"] == alternative_path_value) & (df["AlternativePath"] == canonical_path_value)]
         if filtered_df.empty:
             print("Aucune ligne du CSV ne correspond aux valeurs extraites du fichier texte.")
             gene_ids = []
-        else : 
-            canon_ids = filtered_df.iloc[0]["CanonicalPathGenes"]
-            alt_ids = filtered_df.iloc[0]["AlternativePathGenes"]
-            canon_list = canon_ids.split("/") if isinstance(canon_ids, str) and canon_ids.strip() else []
-            alt_list = alt_ids.split("/") if isinstance(alt_ids, str) and alt_ids.strip() else []
-            gene_ids = list(set(canon_list + alt_list))
+        else :
+            alt_ids = filtered_df.iloc[0]["CanonicalPathGenes"]
+            gene_ids = list(set(alt_ids.split("/") if isinstance(alt_ids, str) and alt_ids.strip() else []))
 
     else:
-      
-        canon_ids = filtered_df.iloc[0]["CanonicalPathGenes"]
         alt_ids = filtered_df.iloc[0]["AlternativePathGenes"]
-        canon_list = canon_ids.split("/") if isinstance(canon_ids, str) and canon_ids.strip() else []
-        alt_list = alt_ids.split("/") if isinstance(alt_ids, str) and alt_ids.strip() else []
-        gene_ids = list(set(canon_list + alt_list))
+        gene_ids = list(set(alt_ids.split("/") if isinstance(alt_ids, str) and alt_ids.strip() else []))
 
     if not gene_ids:
         print("Aucun gene ID trouvé dans le CSV pour les conditions spécifiées.")
@@ -1815,9 +1864,8 @@ def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_tx
     # 6. Pour chaque gene ID extrait, créer un enregistrement avec une séquence composée uniquement de gaps
     #Check if gene_canon and gene_alt are defined
     
-    if gene_canon and gene_alt :
-        print("gene_canon and gene_alt are defined")
-        gene_ids = list(set(gene_ids + gene_canon.split("/") + gene_alt.split("/")))
+    if gene_alt :
+        gene_ids = list(set(gene_ids + gene_alt.split("/")))
 
     for gene_id in gene_ids:
         gap_seq = "-" * seq_length
@@ -1897,6 +1945,8 @@ if __name__ == "__main__":
                         help="Align all s-exons along the canonical path (not just event + neighbors)")
     parser.add_argument("--all_path_and_filter", action="store_true",
                         help="Align all s-exons along the canonical path AND apply HMM filtering on each (implies --all_path)")
+    parser.add_argument("--lvl_filter_del", type=int, choices=[0, 1, 2], default=2,
+                        help="Niveau de filtrage des séquences ALT (deletion): 2=ALT_M_M uniquement, 1=exclure ALT_G_G, 0=tout garder (défaut: 2)")
 
     args = parser.parse_args()
 
@@ -1967,12 +2017,26 @@ if __name__ == "__main__":
     
     #treat_a3m(a3m_fichier)
 
-    ID_exon, exon_coordinates_transcript,exons_id_red = process_transcript(gene_id_query, GAP, IDENTITY, inter_path, msa_directory, 
-                                                           path_table_path, 
+    ID_exon, exon_coordinates_transcript,exons_id_red = process_transcript(gene_id_query, GAP, IDENTITY, inter_path, msa_directory,
+                                                           path_table_path,
                                                     nouveau_repertoire, query_transcrit_id,s_exon_table_path,
                                                     a3m_fichier,exons_id_red,path_type,filter_all,nouveau_repertoire_msa_red,event_type,filter_evalue,epsilon,
                                                     extand, all_protein_path,cut_extand,min_residues_for_neighbor, filter_bit=filter_bit, filter_bit_res=filter_bit_res)
-         
+
+    # Check if any canonical s_exons had no sequences in the MSA
+    output_txt = os.path.join(nouveau_repertoire, "output.txt")
+    if os.path.isfile(output_txt):
+        for line in open(output_txt, encoding="utf-8", errors="ignore"):
+            if line.startswith("Canonique s-exons empty"):
+                import ast as _ast
+                empty_sexons = _ast.literal_eval(line.split(":", 1)[1].strip())
+                if empty_sexons:
+                    error_path = os.path.join(SHIRE, "error.txt")
+                    with open(error_path, "w") as _f:
+                        _f.write(f"Input MSA does not contain event of interest (empty s-exons: {empty_sexons})\n")
+                    print(f"[ERROR] Canonical s-exons with no MSA sequences: {empty_sexons} — stopping.")
+                    sys.exit(1)
+
     output_fasta = create_concatenated_fasta(nouveau_repertoire, path_type, exons_id_red, nouveau_repertoire_msa_red)
     print("creation table presence exons")
     long_protein = longprotein(nouveau_repertoire, 10e-2)
@@ -1986,13 +2050,19 @@ if __name__ == "__main__":
         #print("exon_id_red: ",exons_id_red)
         #print("Neighbor groups:", neighbor_groups)
        
-        filtered_labels = filter_deletion(long_protein)
-
-
+        all_labels, filtered_labels = filter_deletion(long_protein, lvl=args.lvl_filter_del)
 
         msa_deletion_raw = os.path.join(nouveau_repertoire, "msa_s_exon_deletion_raw.fasta")
         msa_deletion = os.path.join(nouveau_repertoire,"msa_s_exon_deletion.fasta")
-        print(len(filtered_labels), "IDs retained after filtering.")
+        # Toute séquence du set alt absente de la table d'états n'a été retrouvée dans
+        # aucun s-exon flanquant → donneur ET accepteur absents → ALT_G_G dès la source,
+        # pour qu'elle soit étiquetée partout (pas seulement à l'annotation). N'affecte
+        # PAS filtered_labels (déjà calculé ci-dessus, M_M only) → datation inchangée.
+        if os.path.isfile(msa_deletion_raw):
+            for _rec in SeqIO.parse(msa_deletion_raw, "fasta"):
+                all_labels.setdefault(_rec.id, "ALT_G_G")
+        print(len(all_labels), "IDs total,", len(filtered_labels), "retained after filtering (lvl={}).".format(args.lvl_filter_del))
+        annotate_raw_deletion_msa(all_labels, msa_deletion_raw, os.path.join(nouveau_repertoire_msa_red, "alt_no_filtered.fasta"))
         modifiy_deletion_msa(filtered_labels, msa_deletion_raw, ases_csv_path, ases_txt, msa_deletion)
         # Create a can_ali.fasta,alt_ali.fasta,seed_CAN.fasta,seed_ALT.fasta
         can_ali = list(SeqIO.parse(os.path.join(nouveau_repertoire,"msa_s_exon_EVENT.fasta"), "fasta"))
@@ -2004,15 +2074,13 @@ if __name__ == "__main__":
             if record.id.startswith(PREFIXES_SEED):
                 seed_ALT.append(record)
         seed_ALT = MultipleSeqAlignment(seed_ALT)
-        can_no_filtered = list(SeqIO.parse(os.path.join(nouveau_repertoire,"msa_s_exon_cassette_no_filtered.fasta"), "fasta"))         
-        seq_alt_raw = list(SeqIO.parse(os.path.join(nouveau_repertoire,"msa_s_exon_deletion_raw.fasta"), "fasta"))  
+        can_no_filtered = list(SeqIO.parse(os.path.join(nouveau_repertoire,"msa_s_exon_cassette_no_filtered.fasta"), "fasta"))
         non_taken = list(SeqIO.parse(os.path.join(nouveau_repertoire,"msa_s_exon_NON_TAKEN.fasta"), "fasta"))
         SeqIO.write(can_ali,os.path.join(nouveau_repertoire_msa_red,"can_ali.fasta"), "fasta")
         SeqIO.write(alt_ali,os.path.join(nouveau_repertoire_msa_red,"alt_ali.fasta"), "fasta")
         SeqIO.write(seed_CAN,os.path.join(nouveau_repertoire_msa_red,"seed_CAN.fasta"), "fasta")
         SeqIO.write(seed_ALT,os.path.join(nouveau_repertoire_msa_red,"seed_ALT.fasta"), "fasta")
         SeqIO.write(can_no_filtered,os.path.join(nouveau_repertoire_msa_red,"can_no_filtered.fasta"), "fasta")
-        SeqIO.write(seq_alt_raw,os.path.join(nouveau_repertoire_msa_red,"alt_no_filtered.fasta"), "fasta")
         SeqIO.write(non_taken,os.path.join(nouveau_repertoire_msa_red,"non_taken.fasta"), "fasta")
         plot_msa_logo_with_gaps(os.path.join(nouveau_repertoire_msa_red,"can_ali.fasta"),os.path.join(nouveau_repertoire_msa_red,"cassette_full.png"))
         plot_msa_logo_with_gaps(os.path.join(nouveau_repertoire_msa_red,"seed_CAN.fasta"),os.path.join(nouveau_repertoire_msa_red,"cassette_seed.png"))

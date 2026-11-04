@@ -148,19 +148,23 @@ def copy_side_logo_with_shared_fallback(
     return False
 
 
-def build_msa_input(event_dir: Path, target_dir: Path, gene_default: str, warnings: list[str]) -> None:
+def build_msa_input(event_dir: Path, target_dir: Path, gene_default: str, warnings: list[str], mode: str = "c") -> None:
     msas_input_dir = event_dir / "msas_input"
     if not msas_input_dir.exists():
         warnings.append(f"missing directory: {msas_input_dir}")
         return
+
+    lmap = _label_map(mode)
 
     for label_dir in sorted(msas_input_dir.iterdir()):
         if not label_dir.is_dir():
             continue
 
         info_src = label_dir / "info.txt"
+        gene_id, transcript_id = parse_info_file(info_src)
 
-        destination = target_dir / label_dir.name
+        mapped_name = lmap.get(label_dir.name, label_dir.name)
+        destination = target_dir / mapped_name
         destination.mkdir(parents=True, exist_ok=True)
 
         copy_candidate(
@@ -228,6 +232,12 @@ def _transcript_dir_label(transcript_id: str) -> str:
     return tid.replace("/", "_")
 
 
+def _label_map(mode: str) -> dict[str, str]:
+    if mode == "c":
+        return {"can": "presence", "alt": "absence"}
+    return {"can": "can", "alt": "alt"}
+
+
 def copy_msa_outputs(
     event_dir: Path,
     target_dir: Path,
@@ -236,6 +246,9 @@ def copy_msa_outputs(
     all_path: bool = False,
     mode: str = "c",
 ) -> None:
+    lmap = _label_map(mode)
+    pres = lmap["can"].upper()
+    abse = lmap["alt"].upper()
     align_root = event_dir / "New_alignement"
     source_dir = align_root / "exclusif_paths"
 
@@ -257,21 +270,32 @@ def copy_msa_outputs(
     if not source_dir.exists():
         warnings.append(f"missing directory: {source_dir}")
     else:
-        copy_candidate(source_dir, ["seed_CAN.fasta"], seed_dir / "CAN_seed.fasta", warnings)
-        copy_candidate(source_dir, ["seed_ALT.fasta"], seed_dir / "ALT_seed.fasta", warnings)
+        copy_candidate(source_dir, ["seed_CAN.fasta"], seed_dir / f"{pres}_seed.fasta", warnings)
+        copy_candidate(source_dir, ["seed_ALT.fasta"], seed_dir / f"{abse}_seed.fasta", warnings)
 
         copy_candidate(
             source_dir,
             ["CAN_seed_logo.png", "can_seed_logo.png", "cassette_seed.png"],
-            seed_dir / "CAN_seed_logo.png",
+            seed_dir / f"{pres}_seed_logo.png",
             warnings,
         )
         copy_candidate(
             source_dir,
             ["ALT_seed_logo.png", "alt_seed_logo.png"],
-            seed_dir / "ALT_seed_logo.png",
+            seed_dir / f"{abse}_seed_logo.png",
             warnings,
         )
+
+        # seed distribution matrices (logo data); seed KL vector (mut_exclusive only)
+        for cand, dst in (("CAN_seed_distribution.csv", f"{pres}_seed_distribution.csv"),
+                          ("ALT_seed_distribution.csv", f"{abse}_seed_distribution.csv")):
+            src = first_existing(source_dir, [cand])
+            if src:
+                copy_file(src, seed_dir / dst)
+        if mode == "m":
+            kl = first_existing(source_dir, ["seed_KL.csv"])
+            if kl:
+                copy_file(kl, seed_dir / "seed_KL.csv")
 
         # MEX.png: combined CAN+ALT seed plot, only relevant in mutually exclusive mode
         if mode == "m":
@@ -285,41 +309,51 @@ def copy_msa_outputs(
         copy_candidate(
             source_dir,
             ["CAN_seed.hmm", "can_seed_hmmer.hmm", "can_event.hmm", "eventhmmer.hmm", "seed_unified_aligned.hmm"],
-            hmm_dir / "CAN_seed.hmm",
+            hmm_dir / f"{pres}_seed.hmm",
             warnings,
         )
         copy_candidate(
             source_dir,
             ["ALT_seed.hmm", "alt_seed_hmmer.hmm", "alt_event.hmm"],
-            hmm_dir / "ALT_seed.hmm",
+            hmm_dir / f"{abse}_seed.hmm",
             warnings,
         )
 
-        copy_candidate(source_dir, ["can_ali.fasta"], expanded_dir / "CAN_expanded.fasta", warnings)
-        copy_candidate(source_dir, ["alt_ali.fasta"], expanded_dir / "ALT_expanded.fasta", warnings)
+        copy_candidate(source_dir, ["can_ali.fasta"], expanded_dir / f"{pres}_expanded.fasta", warnings)
+        copy_candidate(source_dir, ["alt_ali.fasta"], expanded_dir / f"{abse}_expanded.fasta", warnings)
 
         # raw full alignments → expanded/MSA_path_query/raw/
-        can_raw = first_existing(source_dir, ["can_no_filtered.fasta"])
-        alt_raw = first_existing(source_dir, ["alt_no_filtered.fasta"])
-        if can_raw or alt_raw:
+        # cassette: can_no_filtered.fasta ; mut_exclusive: can_ali_no_filtered.fasta
+        can_raw = first_existing(source_dir, ["can_no_filtered.fasta", "can_ali_no_filtered.fasta"])
+        alt_raw = first_existing(source_dir, ["alt_no_filtered.fasta", "alt_ali_no_filtered.fasta"])
+        # mut_exclusive only: sequences the softmax could not assign to CAN or ALT
+        undecided_raw = first_existing(source_dir, ["undecided.fasta"])
+        if can_raw or alt_raw or undecided_raw:
             raw_msa_path_dir.mkdir(parents=True, exist_ok=True)
             if can_raw:
-                copy_file(can_raw, raw_msa_path_dir / "CAN_raw.fasta")
+                copy_file(can_raw, raw_msa_path_dir / f"{pres}_raw.fasta")
             if alt_raw:
-                copy_file(alt_raw, raw_msa_path_dir / "ALT_raw.fasta")
+                copy_file(alt_raw, raw_msa_path_dir / f"{abse}_raw.fasta")
+            if undecided_raw:
+                copy_file(undecided_raw, raw_msa_path_dir / "undecided.fasta")
 
         copy_candidate(
             source_dir,
             ["CAN_expanded_logo.png", "can_expanded_logo.png", "cassette_full.png"],
-            expanded_dir / "CAN_expanded_logo.png",
+            expanded_dir / f"{pres}_expanded_logo.png",
             warnings,
         )
         copy_candidate(
             source_dir,
             ["ALT_expanded_logo.png", "alt_expanded_logo.png"],
-            expanded_dir / "ALT_expanded_logo.png",
+            expanded_dir / f"{abse}_expanded_logo.png",
             warnings,
         )
+
+        # combined expanded plot: CAN+ALT expanded logos + reused seed KL bars
+        exp_combined = first_existing(source_dir, ["expanded_combined.png"])
+        if exp_combined:
+            copy_file(exp_combined, expanded_dir / "expanded_combined.png")
 
     if not align_root.exists():
         warnings.append(f"missing directory: {align_root}")
@@ -333,6 +367,7 @@ def copy_msa_outputs(
     donor_copied = False
     acceptor_copied = False
 
+    flank_lines: list = []
     copied_s_exons = 0
     for transcript_dir in sorted(align_root.iterdir()):
         if not transcript_dir.is_dir() or transcript_dir.name == "exclusif_paths":
@@ -353,27 +388,48 @@ def copy_msa_outputs(
 
         dirname = transcript_dir.name
         if can_label and dirname == can_label:
-            subdir = "can"
+            subdir = lmap["can"]
+            form_label, transcript_id = "CAN", can_transcript_id
         elif alt_label and dirname == alt_label:
-            subdir = "alt"
+            subdir = lmap["alt"]
+            form_label, transcript_id = "ALT", alt_transcript_id
         else:
             subdir = sanitize_component(dirname, dirname)
+            form_label, transcript_id = subdir, dirname
 
-        # seed/MSA_path_query/can/: donor/acceptor from concatenated_*_after_ali.fasta (first found)
-        if not donor_copied:
-            donor_src = transcript_dir / "concatenated_donor_after_ali.fasta"
-            if donor_src.exists():
-                donor_dest_dir = seed_msa_path_dir / "can"
-                donor_dest_dir.mkdir(parents=True, exist_ok=True)
-                copy_file(donor_src, donor_dest_dir / "donor.fasta")
-                donor_copied = True
-        if not acceptor_copied:
-            acceptor_src = transcript_dir / "concatenated_acceptor_after_ali.fasta"
-            if acceptor_src.exists():
-                acceptor_dest_dir = seed_msa_path_dir / "can"
-                acceptor_dest_dir.mkdir(parents=True, exist_ok=True)
-                copy_file(acceptor_src, acceptor_dest_dir / "acceptor.fasta")
-                acceptor_copied = True
+        # seed/MSA_path_query/<form>/: donor + acceptor of THIS form, per transcript.
+        # (Previously copied once into lmap["can"] -> the alt form never got its seed
+        #  donor/acceptor; only visible in mut_exclusive, which has two transcript dirs.)
+        for src_name, dst_name in (("concatenated_donor_after_ali.fasta", "donor.fasta"),
+                                   ("concatenated_acceptor_after_ali.fasta", "acceptor.fasta")):
+            src = transcript_dir / src_name
+            if src.exists():
+                dest_dir = seed_msa_path_dir / subdir
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                copy_file(src, dest_dir / dst_name)
+                if dst_name == "donor.fasta":
+                    donor_copied = True
+                else:
+                    acceptor_copied = True
+
+        # collect this form's seed-flank info (written by cut_concatenated_fasta) -> MSA_output/info.txt
+        flank_file = transcript_dir / "flank_info.txt"
+        if flank_file.exists():
+            info = {}
+            for line in flank_file.read_text().splitlines():
+                if "\t" in line:
+                    k, v = line.split("\t", 1)
+                    info[k.strip()] = v.strip()
+            try:
+                exon_len = int(info.get("exon_len", "0"))
+                la = int(info.get("left_added", "0"))
+                ra = int(info.get("right_added", "0"))
+                flank_lines.append(
+                    f"{form_label} ({transcript_id}): exon {exon_len} aa, "
+                    f"left +{la}, right +{ra}  -> seed {exon_len + la + ra} aa"
+                )
+            except ValueError:
+                pass
 
         # expanded/MSA_path_query: donor + acceptor always; other s_exons only in all_path mode
         filtered_fasta = [p for p in all_fasta if "no_filtered" not in p.name.lower()]
@@ -419,8 +475,16 @@ def copy_msa_outputs(
     if not acceptor_copied:
         warnings.append(f"concatenated_acceptor_after_ali.fasta not found in any transcript dir under {align_root}")
 
+    # MSA_output/info.txt: how many residues were added around each form's differential exon
+    if flank_lines:
+        with open(target_dir / "info.txt", "w") as fh:
+            fh.write("Event seed: flanking residues added around the differential exon "
+                     "(target 3 aa per side, capped at the protein start/stop boundaries).\n")
+            for line in flank_lines:
+                fh.write(line + "\n")
+
     if all_path and thoraxe_msa_dir.exists():
-        for path_type, exon_list in [("can", can_exons), ("alt", alt_exons)]:
+        for path_type, exon_list in [(lmap["can"], can_exons), (lmap["alt"], alt_exons)]:
             if not exon_list:
                 continue
             dest = seed_msa_path_dir / path_type
@@ -469,7 +533,38 @@ def try_render_tree_svg(newick_file: Path, output_svg: Path) -> tuple[bool, Opti
         return False, str(exc)
 
 
-def build_phylogeny(event_dir: Path, target_dir: Path, warnings: list[str]) -> None:
+def try_render_schema_svg(phylo_dir: Path, mode: str = "c") -> tuple[bool, Optional[str]]:
+    """Génère phylo_dir/tree_schema.svg (schéma simplifié collapsé aux classes
+    cibles) via make_simple_trees_asis (mode asis, réutilise les états, pas de
+    pastml). Nécessite tree.nwk + species_to_ott.csv + dating.txt déjà présents
+    dans phylo_dir. C'est le SVG par défaut (le full tree n'est produit que si
+    --render-full-tree)."""
+    try:
+        import make_simple_trees_asis as mst
+    except Exception as exc:  # pragma: no cover
+        return False, f"import make_simple_trees_asis failed: {exc}"
+    try:
+        mst.SAME_LENGTH = False
+    except Exception:
+        pass
+    try:
+        match = re.search(r"ENSG\d+", str(phylo_dir))
+        label = match.group(0) if match else phylo_dir.name
+        event_id = phylo_dir.parent.name if phylo_dir.parent is not None else ""
+        # Mode m (mutuellement exclusif) -> legende CAN/ALT/BOTH ; sinon cassette
+        # (Presence/Absence/Potentially spliced).
+        labels = {"CAN": "CAN", "ALT": "ALT", "BOTH": "BOTH"} if mode == "m" else None
+        ok = mst.render_schema_svg(
+            str(phylo_dir / "tree.nwk"), str(phylo_dir), label=label, event_id=event_id,
+            svg_name="tree_schema.svg", svg_named_name="tree_schema_named.svg", labels=labels)
+        if not ok:
+            return False, "no TARGET_CLASS in tree (schema empty)"
+        return True, None
+    except Exception as exc:  # pragma: no cover
+        return False, str(exc)
+
+
+def build_phylogeny(event_dir: Path, target_dir: Path, warnings: list[str], mode: str = "c") -> None:
     phylogeny_warnings: list[str] = []
 
     def add_phylogeny_warning(message: str) -> None:
@@ -494,15 +589,106 @@ def build_phylogeny(event_dir: Path, target_dir: Path, warnings: list[str]) -> N
 
     copy_candidate(source_dir, ["date.txt"], target_dir / "dating.txt", warnings)
 
-    if not copy_candidate(source_dir, ["annotated_tree.svg"], target_dir / "tree.svg", warnings):
-        tree_nwk = target_dir / "tree.nwk"
-        if tree_nwk.exists():
-            rendered, render_error = try_render_tree_svg(tree_nwk, target_dir / "tree.svg")
-            if not rendered and render_error:
-                add_phylogeny_warning(f"tree.svg rendering failed: {render_error}")
+    # SVG. Par défaut : SCHÉMA simplifié (tree_schema.svg) via make_simple_trees_asis.
+    # Le full tree annoté (tree.svg) n'est copié que si --render-full-tree a été
+    # passé en amont (=> annotated_tree.svg existe). Plus de rendu full "moche" par
+    # défaut ; sauf demande explicite du full tree.
+    annotated_svg = source_dir / "annotated_tree.svg"
+    if annotated_svg.exists():
+        copy_file(annotated_svg, target_dir / "tree.svg")
+    tree_nwk = target_dir / "tree.nwk"
+    if tree_nwk.exists():
+        ok_schema, schema_error = try_render_schema_svg(target_dir, mode=mode)
+        if not ok_schema and schema_error:
+            add_phylogeny_warning(f"tree_schema.svg generation failed: {schema_error}")
 
     copy_candidate(source_dir, ["annotated_tree.png"], target_dir / "tree.png", warnings)
 
+    # PastML output: si présent dans date_a3m/pastML/, on le conserve dans phylogeny/pastML/
+    pastml_src = source_dir / "pastML"
+    if pastml_src.exists() and pastml_src.is_dir():
+        pastml_dst = target_dir / "pastML"
+        if pastml_dst.exists():
+            shutil.rmtree(pastml_dst)
+        shutil.copytree(pastml_src, pastml_dst)
+
+
+
+_PA_SUBS = [
+    (re.compile(r"Presence=CAN\b"), "Presence=PRESENCE"),
+    (re.compile(r"Presence=ALT\b"), "Presence=ABSENCE"),
+    (re.compile(r"status=CAN\b"), "status=PRESENCE"),
+    (re.compile(r"status=ALT\b"), "status=ABSENCE"),
+    (re.compile(r"\bbit_res_CAN\b"), "bit_res_PRESENCE"),
+    (re.compile(r"\bbit_res_ALT\b"), "bit_res_ABSENCE"),
+    (re.compile(r"\bbit_CAN\b"), "bit_PRESENCE"),
+    (re.compile(r"\bbit_ALT\b"), "bit_ABSENCE"),
+    (re.compile(r"\bEvalue_non_hmm_CAN\b"), "Evalue_non_hmm_PRESENCE"),
+    (re.compile(r"\bEvalue_non_hmm_ALT\b"), "Evalue_non_hmm_ABSENCE"),
+    (re.compile(r"\bEvalue_CAN\b"), "Evalue_PRESENCE"),
+    (re.compile(r"\bEvalue_ALT\b"), "Evalue_ABSENCE"),
+    (re.compile(r"\balt_label=ALT_"), "absence_label=ABSENCE_"),
+    (re.compile(r"\balt_label=ALT\b"), "absence_label=ABSENCE"),
+    (re.compile(r"\bALT_([MGX]_[MGX])\b"), r"ABSENCE_\1"),
+    (re.compile(r"\btranscritID_CAN\b"), "transcritID_PRESENCE"),
+    (re.compile(r"(^|\s)CAN :"), r"\1PRESENCE :"),
+]
+
+
+def _rewrite_states_presence_absence(event_dir: Path) -> None:
+    """Cassette (skipped-exon) uniquement : dans les fichiers FINAUX, réécrit les
+    états CAN/ALT en PRESENCE/ABSENCE (BOTH inchangé). Appelée seulement pour
+    mode=='c' → MEX garde CAN/ALT. N'agit que sur les sorties finales : toute la
+    logique interne du pipeline a déjà consommé les CAN/ALT → aucun impact.
+    Substitutions ciblées par champ (pas de remplacement aveugle)."""
+    def _rewrite_text(p: Path) -> None:
+        if not p.is_file():
+            return
+        try:
+            t = p.read_text(encoding="utf-8")
+        except Exception:
+            return
+        new = t
+        for rx, rep in _PA_SUBS:
+            new = rx.sub(rep, new)
+        if new != t:
+            p.write_text(new, encoding="utf-8")
+
+    _rewrite_text(event_dir / "ases.txt")
+    _rewrite_text(event_dir / "phylogeny" / "tree.nwk")
+    _rewrite_text(event_dir / "phylogeny" / "dating.txt")
+    msa_in = event_dir / "MSA_input"
+    if msa_in.exists():
+        for f in msa_in.rglob("*.a3m"):
+            _rewrite_text(f)
+    msa_out = event_dir / "MSA_output"
+    if msa_out.exists():
+        for f in msa_out.rglob("*.fasta"):
+            _rewrite_text(f)
+
+    # species_to_ott.csv (TSV) : valeurs de la colonne Presence + en-têtes GeneIDs
+    sp = event_dir / "phylogeny" / "species_to_ott.csv"
+    if sp.is_file():
+        try:
+            lines = sp.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            lines = []
+        if lines:
+            header = ["GeneIDs_PRESENCE" if h == "GeneIDs_CAN"
+                      else "GeneIDs_ABSENCE" if h == "GeneIDs_ALT" else h
+                      for h in lines[0].split("\t")]
+            pres_i = header.index("Presence") if "Presence" in header else None
+            vmap = {"CAN": "PRESENCE", "ALT": "ABSENCE"}
+            out = ["\t".join(header)]
+            for ln in lines[1:]:
+                if pres_i is not None:
+                    cols = ln.split("\t")
+                    if len(cols) > pres_i:
+                        cols[pres_i] = vmap.get(cols[pres_i], cols[pres_i])
+                    out.append("\t".join(cols))
+                else:
+                    out.append(ln)
+            sp.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
 def reorganize_outputs(output_base: Path, gene: str, event: str, all_path: bool = False, mode: str = "c") -> list[str]:
@@ -512,10 +698,16 @@ def reorganize_outputs(output_base: Path, gene: str, event: str, all_path: bool 
     if not event_dir.exists():
         raise FileNotFoundError(f"event directory not found: {event_dir}")
 
-    shire_dir = output_base / "Shire"
-    for child in sorted(shire_dir.iterdir()):
-        if child.is_dir() and child.name != event:
-            shutil.rmtree(child)
+    # Cas erreur : si error.txt (ou Omic_MSA_error.txt) existe, on ne garde que
+    # ases.txt + le(s) fichier(s) d'erreur, on supprime tout le reste.
+    error_files = [event_dir / "error.txt", event_dir / "Omic_MSA_error.txt"]
+    has_error = any(f.exists() for f in error_files)
+    if has_error:
+        keep = {event_dir / "ases.txt", *(f for f in error_files if f.exists())}
+        for child in sorted(event_dir.iterdir()):
+            if child not in keep:
+                shutil.rmtree(child) if child.is_dir() else child.unlink()
+        return warnings
 
     msa_input_target = event_dir / "MSA_input"
     msa_output_target = event_dir / "MSA_output"
@@ -525,11 +717,25 @@ def reorganize_outputs(output_base: Path, gene: str, event: str, all_path: bool 
     ensure_clean_dir(msa_output_target)
     ensure_clean_dir(phylogeny_target)
 
-    build_msa_input(event_dir, msa_input_target, gene, warnings)
+    build_msa_input(event_dir, msa_input_target, gene, warnings, mode=mode)
     copy_msa_outputs(event_dir, msa_output_target, gene, warnings, all_path=all_path, mode=mode)
-    build_phylogeny(event_dir, phylogeny_target, warnings)
+    build_phylogeny(event_dir, phylogeny_target, warnings, mode=mode)
 
-    keep = {msa_input_target, msa_output_target, phylogeny_target, event_dir / "ases.txt"}
+    # Cassette (skipped-exon) : CAN/ALT → PRESENCE/ABSENCE dans les sorties finales
+    # (BOTH inchangé). Gated mode=="c" → MEX garde CAN/ALT. Fait ici, après que
+    # toute la logique interne a relu les CAN/ALT → aucun impact pipeline ni MEX.
+    if mode == "c":
+        _rewrite_states_presence_absence(event_dir)
+
+    # Copy candidates_scores.csv to event root before cleanup
+    candidates_src = event_dir / "fastas_for_query" / "can" / "candidates_scores.csv"
+    candidates_dst = event_dir / "candidates_scores.csv"
+    if candidates_src.exists():
+        shutil.copy2(candidates_src, candidates_dst)
+
+    keep = {msa_input_target, msa_output_target, phylogeny_target,
+            event_dir / "ases.txt",
+            event_dir / "candidates_scores.csv"}
     for child in sorted(event_dir.iterdir()):
         if child not in keep:
             shutil.rmtree(child) if child.is_dir() else child.unlink()

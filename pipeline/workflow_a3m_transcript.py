@@ -91,19 +91,23 @@ def best_match_for_target(a3m_path: Path, thoraxe_fa: Path, max_candidates: int 
         for row in scores:
             writer.writerow(row)
 
-    # 6) Trouver le meilleur candidat
-    best = None
-    bestd = None
-    for row in scores:
-        d = row["distance"]
-        is_e = row["is_ENSG0"]
-        if bestd is None \
-          or d < bestd \
-          or (d == bestd and is_e and not best["id"].startswith("ENSG0")):
-            bestd = d
-            best = row
+    # 6) Choix du query : COUVRE-FEU sur la distance d'edition (<= 30), avec
+    #    preference a un candidat humain (ENSG0) parmi ceux assez proches.
+    #    Au-dela de 30, meme le plus proche est ecarte -> le transcrit est skippe
+    #    proprement (return None) au lieu de laisser une query trop divergente
+    #    -- ex. non-humaine et loin -- casser l'aval en silence (exclusif_paths
+    #    vide -> ALIGN_LABEL crash ignore).
+    DIST_MAX = 35
+    within = [r for r in scores if r["distance"] <= DIST_MAX]
+    humans = [r for r in within if r["is_ENSG0"]]
+    pool = humans if humans else within
+    best = min(pool, key=lambda r: r["distance"]) if pool else None
 
     if not best:
+        closest = min(scores, key=lambda r: r["distance"]) if scores else None
+        print(f"[SKIP] aucun candidat query <= distance {DIST_MAX} "
+              f"(plus proche: {closest['id'] if closest else 'NA'} "
+              f"d={closest['distance'] if closest else 'NA'}) -> transcrit ecarte")
         return None,None
 
     # 7) Extraire GeneID et TranscriptID

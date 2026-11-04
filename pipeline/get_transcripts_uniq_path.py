@@ -1,6 +1,7 @@
 """ 
 Permet de générer une liste de transcrit enregistré sous format texte afin  tout les chemis intéressant de l'ESG
 """
+import os
 import pandas as pd
 import sys
 import argparse
@@ -500,20 +501,30 @@ def find_transcripts_by_paths(path_csv, ases_txt, can_id=None, alt_id=None, even
 
             if not canonical_path or not alternative_path:
                 raise ValueError("Erreur : Impossible d'extraire les chemins depuis le fichier ases.txt.")
-            canonical_candidates = df_path[df_path['Path'].str.contains(canonical_path)]
+            canonical_candidates  = df_path[df_path['Path'].str.contains(canonical_path)]
             alternative_candidates = df_path[df_path['Path'].str.contains(alternative_path)]
 
+            def _best_human(candidates, fallback_pool):
+                """Return the most conserved human (ENSG) transcript, fallback to any."""
+                if candidates.empty:
+                    candidates = fallback_pool
+                human = candidates[candidates['GeneID'].astype(str).str.startswith('ENSG')]
+                pool = human if not human.empty else candidates
+                sort_col = next((c for c in ['ConservationSum',
+                                             'MinimumTranscriptWeightedConservation',
+                                             'MinimumConservation']
+                                 if c in pool.columns), None)
+                if sort_col:
+                    pool = pool.sort_values(sort_col, ascending=False)
+                return pool.iloc[0]
+
             if canonical_candidates.empty:
-                print("No exact match found for CanonicalPath; selecting a random transcript.")
-                canonical_transcript = df_path.sample(1).iloc[0]
-            else:
-                canonical_transcript = canonical_candidates.iloc[0]
+                print("No exact match found for CanonicalPath; using most conserved human transcript.")
+            canonical_transcript = _best_human(canonical_candidates, df_path)
 
             if alternative_candidates.empty:
-                print("No exact match found for AlternativePath; selecting a random transcript.")
-                alternative_transcript = df_path.sample(1).iloc[0]
-            else:
-                alternative_transcript = alternative_candidates.iloc[0]
+                print("No exact match found for AlternativePath; using most conserved human transcript.")
+            alternative_transcript = _best_human(alternative_candidates, df_path)
 
             # Si les deux transcripts choisis sont les mêmes, essayer de sélectionner une alternative différente pour ALT
             if canonical_transcript['TranscriptIDCluster'] == alternative_transcript['TranscriptIDCluster']:
@@ -1072,9 +1083,24 @@ def main():
     if args.locus :
         if args.species_locus is None:
             args.species_locus = "homo_sapiens"
-        transcript_ids, exon_ids = pick_subexons_exact(s_exon_path,args.locus, args.species_locus )
-        genes_with_all, genes_without= partition_genes_by_s_exons(s_exon_path,exon_ids)
-        write_min_ases(path_event,output_txt,exon_ids,genes_with_all,genes_without,transcript_ids)
+        transcript_ids, exon_ids = pick_subexons_exact(s_exon_path, args.locus, args.species_locus)
+        if not exon_ids:
+            error_path = os.path.join(args.output_dir, "error.txt")
+            os.makedirs(args.output_dir, exist_ok=True)
+            with open(error_path, "w") as _f:
+                _f.write(f"Event not found in thoraxe s_exon_table for locus {args.locus}\n")
+            print(f"[ERROR] No s_exon found for locus {args.locus} — stopping.")
+            sys.exit(1)
+        try:
+            genes_with_all, genes_without = partition_genes_by_s_exons(s_exon_path, exon_ids)
+        except ValueError as e:
+            error_path = os.path.join(args.output_dir, "error.txt")
+            os.makedirs(args.output_dir, exist_ok=True)
+            with open(error_path, "w") as _f:
+                _f.write(f"Event not enough conserved ({e})\n")
+            print(f"[ERROR] partition_genes_by_s_exons failed: {e} — stopping.")
+            sys.exit(1)
+        write_min_ases(path_event, output_txt, exon_ids, genes_with_all, genes_without, transcript_ids)
 
 
 
