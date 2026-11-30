@@ -1,0 +1,28 @@
+site_name: Shire
+site_description: Dating the emergence of an alternative splicing event from an alignment of homologues
+site_url: https://louiscarrelb.github.io/Shire/
+repo_url: https://github.com/LouisCarrelB/Shire
+repo_name: LouisCarrelB/Shire
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+
+markdown_extensions:
+  - admonition
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Installation: installation.md
+  - The two modes: modes.md
+  - Running Shire: running.md
+  - Output layout: outputs.md
+  - Parameters: parameters.md
+  - Reference data: reference-data.md

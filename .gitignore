@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Nextflow
+.nextflow/
+.nextflow.log*
+work/
+nxf_trace.txt
+nxf_report.html
+nxf_timeline.html
+dag.html
+
+# Outputs
+shire_results/
+results/
+
+# Built documentation
+site/
+
+# Working copies
+*.bak
+*.bak_*
+*.orig
+.DS_Store

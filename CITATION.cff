@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: Shire
+message: If you use Shire, please cite it as below.
+type: software
+authors:
+  - family-names: Carrel-Billiard
+    given-names: Louis
+    email: louis.carrel_billiard@sorbonne-universite.fr
+    affiliation: Sorbonne Université
+repository-code: https://github.com/LouisCarrelB/Shire
+url: https://louiscarrelb.github.io/Shire/
+abstract: >-
+  Shire dates the emergence of an alternative splicing event — a cassette exon
+  or a pair of mutually exclusive exons — from an alignment of homologues of
+  the query transcript and the s-exon decomposition of the gene, by ancestral
+  reconstruction on a dated species tree.
+keywords:
+  - alternative splicing
+  - cassette exon
+  - mutually exclusive exons
+  - molecular evolution
+  - ancestral reconstruction
+license: MIT
+version: 1.0.0
