@@ -48,6 +48,7 @@ params.run_noncritical      = (params.run_noncritical == null ? true : params.ru
 params.all_path             = false
 params.all_path_and_filter  = false
 params.lvl_filter_del       = params.lvl_filter_del ?: 2
+params.absence_flancs_adjacents = false
 // Assignation CAN/ALT du pool (mut_exclusive) : vote par colonnes
 // discriminantes, ou softmax historique. Ce fichier ne declare aucune valeur,
 // il verifie seulement qu'elles sont fournies : les defauts du pipeline sont
@@ -409,6 +410,7 @@ process ALIGN_LABEL {
     ${params.filter_bit     != null ? "--filter_bit "     + params.filter_bit     : ""} \
     ${params.filter_bit_res != null ? "--filter_bit_res " + params.filter_bit_res : ""} \
     --lvl_filter_del ${params.lvl_filter_del} \
+    ${params.absence_flancs_adjacents ? "--absence_flancs_adjacents" : ""} \
     --extand \
     ${params.all_path_and_filter ? "--all_path_and_filter" : params.all_path ? "--all_path" : ""}
 
@@ -709,6 +711,7 @@ process REORGANIZE_OUTPUTS {
     all_path              : params.all_path,
     all_path_and_filter   : params.all_path_and_filter,
     lvl_filter_del        : params.lvl_filter_del,
+    absence_flancs_adjacents : params.absence_flancs_adjacents,
     assign                : params.assign,
     vote_kl_thr           : params.vote_kl_thr,
     vote_floor            : params.vote_floor,

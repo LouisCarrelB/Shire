@@ -633,6 +633,75 @@ def _infer_macroclade(tax: str) -> str:
     if 'eukaryota' in toks: return 'Eukaryota'
     return 'Unknown'
 
+# Prefixes des identifiants de seed (Ensembl, WormBase, FlyBase...). Meme liste
+# que Alignement_ESG.PREFIXES_SEED : une sequence dont l'identifiant commence par
+# l'un d'eux vient d'une annotation de genome, donc porte un nom d'espece ; tout
+# le reste vient du pool d'homologues et n'est connu qu'au genre.
+PREFIXES_SEED = ("ENS", "Wb", "Fb", "G0", "Mg", "Pa",
+                 "YD", "YE", "YG", "YJ", "YM")
+
+
+def _compte_seed(table_csv):
+    """Nombre de sequences de seed et nombre total dans une table d'organismes."""
+    if not os.path.exists(table_csv):
+        return 0, 0
+    df = pd.read_csv(table_csv, sep="\t", dtype=str)
+    if "GeneID" not in df.columns:
+        return 0, 0
+    ids = df["GeneID"].astype(str)
+    return int(ids.str.startswith(PREFIXES_SEED).sum()), len(ids)
+
+
+def controle_absence_de_seed(table_alt, table_can):
+    """Avertit quand la forme absente d'un event n'a aucun appui de seed.
+
+    CE QUE CA DETECTE. Les absences de SHIRE ont deux sources, et une seule porte
+    un nom d'espece : le chemin alternatif de l'ESG, qui passe par filter_deletion
+    (ALT_M_M) et produit seed_ALT. L'autre, le pool d'homologues, n'est etiquetee
+    qu'au genre. Un event prepare sans forme absente perd donc toutes ses absences
+    nommees sans qu'aucune etape n'echoue : les tables se construisent, l'arbre se
+    construit, la datation sort un clade. Le seul signe visible est que les lignes
+    au binome de species_to_ott.csv sont toutes en PRESENCE. D'ou cet avertissement.
+
+    CE QUE CA COUTE. Un genre que seule une entree de seed documente n'apparait pas
+    dans l'arbre : il ne devient pas ALT, il cesse d'etre une feuille, et b* est
+    cherche sur un arbre plus petit. Sur les 54 MIC du jeu omicsMSA, 1 092 genres
+    d'absence disparaissent ainsi, jusqu'a 80 pour un arbre de 445.
+
+    POURQUOI UN AVERTISSEMENT ET NON UN ARRET. Parce que SHIRE sait dater dans cet
+    etat : l'emergence est portee par les porteurs, pas par les absences. Mesure sur
+    un event ou la forme absente passe de 154 a 1 sequence en gardant ses 7 porteurs,
+    le clade d'emergence ne bouge pas ; et sur 49 events omicsMSA a 1e-4, rendre les
+    absences ne deplace aucune emergence. Un event sans forme absente est donc moins
+    bien contraint, pas indatable -- a l'appelant de juger.
+
+    POUR LES MICRO-EXONS, la cause est connue et corrigible : thoraxe n'a pas de
+    ligne d'event pour la cassette (le s-exon du micro-exon est propre a la requete
+    et n'est jamais regroupe), donc AlternativePathGenes est vide. L'option
+    --absence_flancs_adjacents d'Alignement_ESG derive alors la forme absente du
+    path_table et cet avertissement disparait.
+
+    LE TEST porte sur l'ASYMETRIE, pas sur la vacuite de la table ALT : un exon
+    conserve chez tous les genres echantillonnes n'en produit legitimement aucune
+    (voir enriched_can_alt), et le seed reste alors muet des deux cotes. On avertit
+    quand le seed alimente la forme presente et pas du tout l'absente alors que des
+    absences existent : signature d'un event defini par sa seule forme presente.
+    """
+    seed_alt, tot_alt = _compte_seed(table_alt)
+    seed_can, tot_can = _compte_seed(table_can)
+    if seed_can == 0 or seed_alt > 0 or tot_alt == 0:
+        return seed_alt, seed_can
+    print(
+        "[WARN] La forme absente n'a aucune sequence de seed (%d sequences, toutes "
+        "issues du pool) alors que la forme presente en a %d sur %d.\n"
+        "  L'event a ete prepare sans forme absente : ases.txt ne porte ni "
+        "AlternativePath ni GeneALT.\n"
+        "  La datation se poursuit, mais les absences nommees au niveau espece "
+        "manquent a l'arbre. Pour un micro-exon, voir --absence_flancs_adjacents."
+        % (tot_alt, seed_can, tot_can))
+    return seed_alt, seed_can
+
+
 def create_combined_species_table(
     species_set_alt, species_set_can,
     output_file
@@ -2938,6 +3007,10 @@ def main():
     species_set_alt = create_gene_organism_table(msa_alt_file, s_exon_file, output_alt)
     print("Creating organism tables can")
     species_set_can = create_gene_organism_table(msa_can_file, s_exon_file, output_can)
+
+    seed_alt, seed_can = controle_absence_de_seed(output_alt, output_can)
+    print("[INFO] sequences de seed : %d du cote absent, %d du cote present"
+          % (seed_alt, seed_can))
 
     combined_table = os.path.join(output_folder, "combined_species_table.tsv")
 

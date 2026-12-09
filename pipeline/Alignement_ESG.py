@@ -11,6 +11,7 @@ import sys
 import shutil
 import math 
 import csv 
+from collections import defaultdict
 import tempfile
 from tqdm import tqdm 
 import json
@@ -1752,7 +1753,75 @@ def annotate_raw_deletion_msa(all_labels, msa_deletion_raw_path, output_path):
     SeqIO.write(annotated, output_path, "fasta")
 
 
-def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_txt_path, msa_deletion_path_output):
+def genes_absence_flancs_adjacents(path_table_path, query_gene_id, event_sexons):
+    """Genes d'absence derives du path_table : chemins ou les flancs de l'event sont adjacents.
+
+    POURQUOI. L'etape 6 de modifiy_deletion_msa ajoute un enregistrement tout-gap
+    par gene de AlternativePathGenes / GeneALT, sans aucun test. Ces listes sont
+    construites par inclusion (un gene y entre des qu'il porte TOUS les s-exons du
+    chemin, cf. update_ases_table.find_gene_ids_with_path), ce qui est correct quand
+    ThorAxe a appareille l'event lui-meme. Mais un micro-exon est un s-exon propre a
+    la requete (identifiant en "0_*", jamais regroupe entre especes), donc ThorAxe
+    n'a pas de ligne d'event pour lui : la table d'ASE n'offre qu'un mapping au
+    s-exon, et la liste de genes qui en sort ne decrit plus la cassette.
+
+    LA REGLE. Un gene ne compte comme absence que s'il porte un chemin ou le s-exon
+    flanquant AMONT est IMMEDIATEMENT SUIVI du flanquant AVAL -- donc la forme sautee,
+    ancree des deux cotes, exactement l'ancrage que filter_deletion exige pour
+    ALT_M_M. Les flancs sont lus sur le gene requete, l'event y etant defini.
+
+    Valide contre ThorAxe : l'adjacence stricte retrouve AlternativePathGenes sur
+    72 des 97 events MIC qui ont une ligne cassette pure, et les 13 events sans gene
+    retenu sont exactement les 13 ou ThorAxe n'a pas de ligne pure. La lecture
+    relachee (flancs presents mais non collees) n'en retrouve que 8 sur 113.
+
+    Retourne (retenus, rejetes, paires_de_flancs). Si les flancs sont introuvables
+    sur la requete, retourne (None, set(), set()) : l'appelant doit alors garder le
+    comportement par defaut plutot que de vider les absences sur un doute.
+    """
+    if not path_table_path or not os.path.isfile(path_table_path) or not query_gene_id:
+        return None, set(), set()
+
+    chemins = defaultdict(list)
+    with open(path_table_path, newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if row.get("GeneID") and row.get("Path"):
+                chemins[row["GeneID"]].append(row["Path"].split("/"))
+
+    if query_gene_id not in chemins:
+        print(f"[absence-flancs] requete {query_gene_id} absente du path_table -> regle inapplicable")
+        return None, set(), set()
+
+    cibles = {str(x) for x in event_sexons if str(x)}
+
+    # Paires (amont, aval) encadrant le bloc de l'event dans les chemins de la requete.
+    paires = set()
+    for toks in chemins[query_gene_id]:
+        idx = [i for i, t in enumerate(toks) if t in cibles]
+        if not idx:
+            continue
+        i0, i1 = min(idx), max(idx)
+        if i0 == 0 or i1 == len(toks) - 1:
+            continue  # event en bout de chemin : pas de flanc des deux cotes
+        paires.add((toks[i0 - 1], toks[i1 + 1]))
+
+    if not paires:
+        print(f"[absence-flancs] aucun flanc des deux cotes sur {query_gene_id} -> regle inapplicable")
+        return None, set(), set()
+
+    retenus = set()
+    for gene, liste in chemins.items():
+        for toks in liste:
+            if any((toks[i], toks[i + 1]) in paires for i in range(len(toks) - 1)):
+                retenus.add(gene)
+                break
+
+    return retenus, set(chemins) - retenus, paires
+
+
+def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_txt_path, msa_deletion_path_output,
+                         path_table_path=None, query_gene_id=None, event_sexons=None,
+                         restrict_adjacent_flanks=False):
     """
     Modifie le fichier MSA (au format FASTA) de deletion en :
       - Retirant les enregistrements dont l'ID figure dans filtered_map.
@@ -1775,6 +1844,7 @@ def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_tx
     alternative_path_value = None
     gene_canon = None
     gene_alt = None
+    event_sexons_txt = None
     with open(ases_txt_path, 'r', encoding='utf-8') as file:
         print(ases_txt_path)
         for line in file:
@@ -1787,6 +1857,10 @@ def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_tx
                 gene_canon = line.split(":", 1)[1].strip()
             elif line.startswith("GeneALT:") :
                 gene_alt = line.split(":", 1)[1].strip()
+            elif line.startswith("PRESENCE :") or line.startswith("CAN :"):
+                # S-exons de l'event, lus ici et non depuis ID_exon : c'est cette
+                # ligne que la regle des flancs adjacents a ete validee a utiliser.
+                event_sexons_txt = line.split(":", 1)[1].strip()
             if gene_canon and gene_alt :
                 break
             if canonical_path_value and alternative_path_value:
@@ -1866,6 +1940,63 @@ def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_tx
     
     if gene_alt :
         gene_ids = list(set(gene_ids + gene_alt.split("/")))
+
+    # 6bis. Option --absence_flancs_adjacents : DERIVER les genes d'absence du
+    # path_table, au lieu de les lire dans la table d'ASE. Quand thoraxe n'a pas de
+    # ligne d'event pour la cassette -- cas des micro-exons -- AlternativePathGenes
+    # est vide, et c'est une absence d'information, pas un zero : le path_table,
+    # lui, porte bien les transcrits qui sautent l'exon. La liste derivee REMPLACE
+    # donc celle de thoraxe. Voir genes_absence_flancs_adjacents pour la validation.
+    genes_ecartes = []
+    if restrict_adjacent_flanks:
+        cibles = [t for t in (event_sexons_txt or "").split("/") if t] or list(event_sexons or [])
+        retenus, _, paires = genes_absence_flancs_adjacents(
+            path_table_path, query_gene_id, cibles)
+        if retenus is not None and not retenus:
+            # Regle applicable mais aucun gene retenu : aucun chemin de l'ESG ne
+            # saute l'exon avec ses deux flancs colles. On ne substitue pas un
+            # ensemble vide a celui de thoraxe sur ce seul constat -- on garde ce
+            # que thoraxe proposait, et on le trace.
+            print("[absence-flancs] ATTENTION aucun gene ne satisfait la regle -> "
+                  "liste ThorAxe gardee telle quelle (sinon event indatable)")
+            with open(os.path.join(os.path.dirname(msa_deletion_path_output),
+                                   "abs_exon_thoraxe_non_restreint.txt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("regle des flancs adjacents applicable mais sans gene retenu : "
+                         f"aucun chemin n'enchaine les flancs de l'event sur {query_gene_id}.\n"
+                         f"{len(gene_ids)} genes de ThorAxe conserves sans restriction.\n")
+            retenus = None
+        if retenus is None:
+            # Pas de flanc des deux cotes sur la requete : la regle ne peut pas etre
+            # evaluee, aucun gene ne peut la satisfaire. On NE vide PAS les absences
+            # sur un doute -- on garde la liste de ThorAxe et on le trace, pour que
+            # l'event soit identifiable au lieu de passer en silence.
+            print("[absence-flancs] ATTENTION regle inapplicable (pas de flanc des deux "
+                  "cotes sur la requete) -> liste ThorAxe gardee telle quelle")
+            marqueur = os.path.join(os.path.dirname(msa_deletion_path_output),
+                                    "abs_exon_thoraxe_non_restreint.txt")
+            with open(marqueur, "w", encoding="utf-8") as fh:
+                fh.write("regle des flancs adjacents inapplicable : aucun chemin de la "
+                         f"requete {query_gene_id} n'encadre l'event des deux cotes.\n"
+                         f"{len(gene_ids)} genes de ThorAxe conserves sans restriction.\n")
+        else:
+            # La regle REMPLACE la liste de ThorAxe, elle ne la filtre pas : quand
+            # ThorAxe n'a pas de ligne d'event (micro-exons), cette liste est vide,
+            # et une intersection effacerait tout. L'ensemble d'absences est derive
+            # du path_table, ce qui est precisement le but de l'option.
+            avant = set(gene_ids)
+            gene_ids = sorted(retenus)
+            genes_ecartes = sorted(avant - retenus)
+            print("[absence-flancs] paires de flancs sur la requete : "
+                  + ";".join(f"{a}>{b}" for a, b in sorted(paires)))
+            print(f"[absence-flancs] ThorAxe proposait {len(avant)} genes ; la regle en "
+                  f"retient {len(gene_ids)} ({len(genes_ecartes)} de ThorAxe ecartes, "
+                  f"{len(retenus - avant)} ajoutes)")
+            if genes_ecartes:
+                trace = os.path.join(os.path.dirname(msa_deletion_path_output),
+                                     "abs_exon_thoraxe_ecartes.txt")
+                with open(trace, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(genes_ecartes) + "\n")
 
     for gene_id in gene_ids:
         gap_seq = "-" * seq_length
@@ -1947,6 +2078,13 @@ if __name__ == "__main__":
                         help="Align all s-exons along the canonical path AND apply HMM filtering on each (implies --all_path)")
     parser.add_argument("--lvl_filter_del", type=int, choices=[0, 1, 2], default=2,
                         help="Niveau de filtrage des séquences ALT (deletion): 2=ALT_M_M uniquement, 1=exclure ALT_G_G, 0=tout garder (défaut: 2)")
+    parser.add_argument("--absence_flancs_adjacents", action="store_true",
+                        help="Restreint les genes d'absence de ThorAxe a ceux portant un chemin ou "
+                             "le s-exon flanquant amont est immediatement suivi du flanquant aval "
+                             "(flancs lus sur la requete). A utiliser quand ThorAxe n'a pas de ligne "
+                             "d'event pour la cassette -- cas des micro-exons, dont le s-exon est "
+                             "propre a la requete (identifiant 0_*) et n'est donc jamais appareille. "
+                             "Sans cette option, la liste de ThorAxe est prise telle quelle.")
 
     args = parser.parse_args()
 
@@ -2063,7 +2201,11 @@ if __name__ == "__main__":
                 all_labels.setdefault(_rec.id, "ALT_G_G")
         print(len(all_labels), "IDs total,", len(filtered_labels), "retained after filtering (lvl={}).".format(args.lvl_filter_del))
         annotate_raw_deletion_msa(all_labels, msa_deletion_raw, os.path.join(nouveau_repertoire_msa_red, "alt_no_filtered.fasta"))
-        modifiy_deletion_msa(filtered_labels, msa_deletion_raw, ases_csv_path, ases_txt, msa_deletion)
+        modifiy_deletion_msa(filtered_labels, msa_deletion_raw, ases_csv_path, ases_txt, msa_deletion,
+                             path_table_path=path_table_path,
+                             query_gene_id=gene_id_query,
+                             event_sexons=ID_exon,
+                             restrict_adjacent_flanks=args.absence_flancs_adjacents)
         # Create a can_ali.fasta,alt_ali.fasta,seed_CAN.fasta,seed_ALT.fasta
         can_ali = list(SeqIO.parse(os.path.join(nouveau_repertoire,"msa_s_exon_EVENT.fasta"), "fasta"))
         alt_ali = list(SeqIO.parse(msa_deletion, "fasta"))

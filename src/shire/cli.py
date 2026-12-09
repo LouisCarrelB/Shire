@@ -89,6 +89,8 @@ def build_command(args: argparse.Namespace, pipeline_dir: Path) -> list[str]:
         cmd.extend(["--filter_bit_res", str(args.filter_bit_res)])
     if args.lvl_filter_del is not None:
         cmd.extend(["--lvl_filter_del", str(args.lvl_filter_del)])
+    if getattr(args, "absence_flancs_adjacents", False):
+        cmd.append("--absence_flancs_adjacents")
     if args.all_path_and_filter:
         cmd.append("--all_path_and_filter")
     elif args.all_path:
@@ -188,6 +190,13 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
                        help="Align every s-exon of the canonical path, not only the two flanks")
     group.add_argument("--all-path-and-filter", action="store_true",
                        help="As --all-path, and keep the unfiltered alignments and per-s-exon HMMs")
+    group.add_argument("--absence-flancs-adjacents", action="store_true",
+                       help="Mode c: derive the absent form from thoraxe/path_table.csv instead of "
+                            "the ASE table. A gene counts as absent only if one of its paths has the "
+                            "event's upstream flanking s-exon immediately followed by the downstream "
+                            "one, flanks read on the query. Use it when thoraxe has no event row for "
+                            "the cassette, which is the case for micro-exons: their s-exon is "
+                            "query-specific and never clustered, so AlternativePathGenes is empty.")
     group.add_argument("--lvl-filter-del", type=int, choices=[0, 1, 2], default=None,
                        help="Mode c: which absences are kept. 2 = matching both flanking s-exons "
                             "(default), 1 = all but those matching neither, 0 = all")
@@ -241,7 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_shared_arguments(prepare)
     prepare.set_defaults(func=run_pipeline, start_from="full", msa=None, msa_input_path=None,
                          filter_evalue=None, filter_bit=None, filter_bit_res=None,
-                         lvl_filter_del=None, all_path=False, all_path_and_filter=False,
+                         lvl_filter_del=None, absence_flancs_adjacents=False,
+                         all_path=False, all_path_and_filter=False,
                          assign=None, vote_kl_thr=None, vote_floor=None, vote_mincov=None,
                          vote_min_agree=None, vote_agree_frac=None, timetree_dir=None,
                          ott_dir=None, reconstruction_method=None, no_run_noncritical=False)
