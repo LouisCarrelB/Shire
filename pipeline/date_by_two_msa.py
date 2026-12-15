@@ -1743,6 +1743,20 @@ _HUMAN_LINEAGE_AGES: dict = {
     "Metazoa": 758.0,
     "Eumetazoa": 743.0,
     "Bilateria": 708.0,
+    # Deuterostomia manquait, et son absence produisait une INVERSION D'AGE :
+    # le repli (lookup TTOL par nom) tombe sur le noeud etiquete 33511, qui
+    # ne porte que 791 feuilles et NE CONTIENT PAS Chordata -- l'etiquette
+    # est posee sur Ambulacraria, pas sur Deuterostomia. Sa profondeur,
+    # 581,1 Ma, est donc celle d'un clade PLUS RECENT que Chordata (588,5),
+    # d'ou un ancetre plus jeune que son descendant et une branche negative.
+    # 635 Ma est la profondeur du vrai noeud, le MRCA des 791 ambulacraires
+    # et des 38 616 chordes : un noeud anonyme de 39 409 feuilles a 634,7 Ma,
+    # entre Bilateria (707,6) et Chordata (588,5).
+    # Derive du MEME arbre que les autres entrees, et par la meme mesure :
+    # l'audit OMIC_to_VastDB/scripts/72_audit_ages_lignee.py reproduit les 25
+    # valeurs deja presentes a moins de 1 Ma chacune avant de deriver
+    # celle-ci, et refuse de conclure si ce controle echoue.
+    "Deuterostomia": 635.0,
     "Chordata": 588.0,
     "Vertebrata": 563.0,
     "Gnathostomata": 462.0,
@@ -2008,7 +2022,18 @@ _UNDATABLE_RE = re.compile(
     r"metagenom\w*|"
     r"synthetic[_\- ]?construct|artificial[_\- ]?sequence|expression[_\- ]?vector|"
     r"cloning[_\- ]?vector|plasmid|"
-    r"unclassified|unidentified|uncultured|environmental[_\- ]?sample)"
+    r"unclassified|unidentified|uncultured|environmental[_\- ]?sample)|"
+    # Procaryotes SANS ESPECE NOMMEE. Ajoute le 14/12/2026. Ce ne sont pas des
+    # taxons interpretables : `Candidatus` designe un clade candidat jamais mis
+    # en culture, et `*_bacterium` / `*_archaeon` est un rang superieur suivi
+    # d'un mot generique -- `Chloroflexi_bacterium`, `Euryarchaeota_archaeon`.
+    # Ils viennent des metagenomes environnementaux et n'ont ni position ni
+    # temps de divergence exploitables. Les bacteries et archees NOMMEES, elles,
+    # RESTENT dans la datation : une homologie reelle chez `Clostridium_sp.` ou
+    # `Halomonas_hydrothermalis` est un signal, pas un artefact, et c'est au
+    # lecteur d'en juger.
+    r"(?:^|[_\- ])Candidatus(?=$|[^A-Za-z])|"
+    r"_(?:bacterium|archaeon)(?=$|[^A-Za-z])"
     r")",
     re.IGNORECASE,
 )
@@ -2028,6 +2053,51 @@ def _is_viral_taxon(name) -> bool:
     return bool(name) and bool(_VIRUS_RE.search(str(name)))
 
 
+# Taxons procaryotes qui ne designent PAS un genre datable. On ne juge ni sur
+# le nom ni sur le domaine seul, mais sur la PROFONDEUR DE LIGNEE, et seulement
+# chez les procaryotes.
+#
+# Ce qu'on ecarte : `Candidatus` n'est pas un genre mais un STATUT de
+# nomenclature (ICNP) -- un organisme connu par son seul ADN, jamais cultive,
+# ne peut pas recevoir de nom valide. Six organismes sans parente, archees et
+# bacteries de phylums differents, se retrouvent donc sous la meme feuille
+# `Candidatus`. De meme `Chloroflexi_bacterium` signifie « une bacterie du
+# phylum Chloroflexi, non identifiee » : le rang est un phylum, et « bacterium »
+# est un mot, pas une espece. Placer un phylum entier sur une seule feuille
+# n'a pas de temps de divergence.
+#
+# Ce qu'on GARDE : toute bacterie ou archee NOMMEE. `Vibrio_parahaemolyticus`,
+# `Halomonas_hydrothermalis`, `Rubrobacter_xylanophilus`, `Massilia_sp.` sont
+# des isolats cultives, avec une souche type et une position reelle dans
+# l'arbre. Si l'exon y est detecte, c'est un signal -- HGT ou faux positif --
+# et c'est au lecteur d'en juger, pas au filtre.
+#
+# POURQUOI RESTREINT AUX PROCARYOTES. `Palpitomonas_bilix`, protiste decrit en
+# 2010 et PORTEUR dans un event, a la meme lignee courte
+# (`Palpitomonas;Eukaryota;cellular_organisms`) parce qu'OTT ne resout pas ses
+# rangs intermediaires. Une regle de profondeur aveugle le supprimerait.
+_DOMAINES_PROCARYOTES = ("Bacteria", "Archaea")
+_PROFONDEUR_MIN = 3     # nombre de rangs exiges avant `cellular_organisms`
+
+
+def _domaine_lignee(lignee):
+    """Domaine d'un taxon = le rang qui precede `cellular_organisms`.
+
+    `lignee` est la liste ORDONNEE feuille -> racine (cf. _GENUS_LINEAGE).
+    """
+    toks = [t for t in (lignee or []) if t]
+    if "cellular_organisms" not in toks:
+        return None, 0
+    i = toks.index("cellular_organisms")
+    return (toks[i - 1] if i > 0 else None), i
+
+
+def _procaryote_sans_genre(lignee):
+    """True si c'est un procaryote dont la lignee est trop plate pour un genre."""
+    dom, profondeur = _domaine_lignee(lignee)
+    return dom in _DOMAINES_PROCARYOTES and profondeur < _PROFONDEUR_MIN
+
+
 def _is_undatable_taxon(name) -> bool:
     """True si ce nom de feuille ne doit pas entrer dans la datation.
 
@@ -2040,12 +2110,18 @@ def _is_undatable_taxon(name) -> bool:
     return bool(_UNDATABLE_RE.search(str(name)))
 
 
-def _prune_undatable_leaves(tree, label=""):
+def _prune_undatable_leaves(tree, label="", genres_exclus=()):
     """Retire les feuilles non datables et les noeuds internes devenus unaires.
+
+    `genres_exclus` : genres ecartes en plus, decides sur la LIGNEE et non sur
+    le nom (cf. _procaryote_sans_genre).
 
     Retourne la liste des noms retires. L'arbre est modifie en place.
     """
-    bad = [l for l in tree.get_leaves() if _is_undatable_taxon(l.name)]
+    exclus = set(genres_exclus or ())
+    bad = [l for l in tree.get_leaves()
+           if _is_undatable_taxon(l.name)
+           or (exclus and str(l.name).strip("'\"").split("_")[0] in exclus)]
     if not bad:
         return []
     names = [l.name for l in bad]
@@ -2312,7 +2388,14 @@ def build_dated_tree(tree_nwk: str, ott_to_csv: str, tt_files: dict) -> "Tree":
     # Virus / metagenomes / sequences synthetiques : hors datation (cf.
     # _UNDATABLE_RE). Couvre Hard Dollo, Hard Dollo MEX et PastML, qui
     # travaillent tous sur cet arbre.
-    _prune_undatable_leaves(tree, label="build_dated_tree ")
+    #
+    # S'y ajoutent les procaryotes dont la lignee ne descend pas jusqu'au genre
+    # (cf. _procaryote_sans_genre) : `Candidatus`, `Chloroflexi`, `Firmicutes`
+    # employes comme feuilles. Les bacteries et archees NOMMEES restent.
+    _plats = {g for g, lin in _GENUS_LINEAGE.items()
+              if _procaryote_sans_genre(lin)}
+    _prune_undatable_leaves(tree, label="build_dated_tree ",
+                            genres_exclus=_plats)
 
     return tree
 
