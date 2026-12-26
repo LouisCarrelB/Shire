@@ -24,11 +24,11 @@ dependencies = [
   # Teste sur 1.78 et 1.85. Bio.SubsMat (retiree en 1.80) n'est plus utilisee ;
   # Bio.pairwise2 l'est encore et est depreciee en amont, elle devra etre
   # remplacee par Bio.Align.PairwiseAligner avant sa suppression.
-  "biopython>=1.78",
-  "numpy>=1.25",
-  "pandas>=2.0",
-  "matplotlib>=3.8",
-  "scipy>=1.11",
+  "biopython>=1.78,<1.86",
+  "numpy>=1.25,<2",
+  "pandas>=2.0,<3",
+  "matplotlib>=3.8,<3.9",
+  "scipy>=1.11,<1.15",
   "tqdm>=4.66",
   "requests>=2.31",
   "ete3>=3.1",

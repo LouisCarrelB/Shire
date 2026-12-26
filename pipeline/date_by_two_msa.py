@@ -1216,6 +1216,12 @@ def render_annotated_tree(
     max_width: int = 150,      # branch width when many leaves
     scale_leaves: int = 2000   # number of leaves that maps to max_width
 ):
+    if not _ETE3_TREEVIEW:
+        raise RuntimeError(
+            "--render-full-tree needs ete3's tree viewer, which needs PyQt5: "
+            "pip install PyQt5. Every other output is produced without it."
+        )
+
     # 1) load tree and count
     tree = Tree(newick_file, format=1)
     n_leaves = len(tree.get_leaves())
@@ -1309,12 +1315,6 @@ def resolve_ott_dir(ott_dir: str = None, timetree_dir: str = None):
     sont souvent deposes cote a cote). Pas de chemin en dur : il depend de la
     machine, et une mauvaise taxonomie donne un arbre faux sans rien casser
     visiblement."""
-    if not _ETE3_TREEVIEW:
-        raise RuntimeError(
-            "--render-full-tree needs ete3's tree viewer, which needs PyQt5: "
-            "pip install PyQt5. Every other output is produced without it."
-        )
-
     candidate = (ott_dir or os.environ.get("SHIRE_OTT_DIR", "")).strip()
 
     if not candidate and timetree_dir:
