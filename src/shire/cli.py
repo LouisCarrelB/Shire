@@ -15,6 +15,7 @@ the ThorAxe transcripts.
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 import shlex
 import subprocess
@@ -141,7 +142,62 @@ def run_pipeline(args: argparse.Namespace) -> int:
         env["NXF_WORK"] = str(args.work_dir.resolve())
 
     print("Executing:", " ".join(shlex.quote(part) for part in cmd))
-    return subprocess.call(cmd, env=env)
+    if args.command == "run" and args.output_base:
+        for event in event_ids(args.subset, args.table, args.output_base.resolve()):
+            # A verdict from a previous run must not outlive it. A stale error.txt is
+            # worse: reorganize_outputs keeps it and deletes everything else, so a
+            # successful rerun would be wiped by the previous failure.
+            folder = args.output_base.resolve() / "Shire" / event
+            for name in ("status.txt", "error.txt"):
+                (folder / name).unlink(missing_ok=True)
+
+    code = subprocess.call(cmd, env=env)
+    if args.command == "run" and args.output_base:
+        report_status(args.subset, args.table, args.output_base.resolve())
+    return code
+
+
+def event_ids(subset: Path, table: Path, output_base: Path) -> list[str]:
+    """Events of the table that this run processes (one gene per run)."""
+    genes = {line.strip().split(".")[0] for line in subset.read_text().splitlines()
+             if line.strip() and not line.startswith("#")}
+    events = []
+    with open(table, newline="") as handle:
+        for row in csv.DictReader(handle):
+            gene = (row.get("ENSG") or row.get("GeneID") or "").strip().split(".")[0]
+            event = (row.get("EVENT") or "").strip()
+            if event and gene in genes and gene == output_base.name:
+                events.append(event)
+    return events
+
+
+def report_status(subset: Path, table: Path, output_base: Path) -> None:
+    """One verdict per event in status.txt, and a summary on screen.
+
+    Nextflow drops a failed event from its channel without a word
+    (errorStrategy 'ignore'), so this runs outside the pipeline: whatever
+    happened inside, an event leaves with OK or with a reason.
+    """
+    gene = output_base.name
+    dated, failed = 0, []
+    for event in event_ids(subset, table, output_base):
+        folder = output_base / "Shire" / event
+        folder.mkdir(parents=True, exist_ok=True)
+        status = folder / "status.txt"
+        if not status.exists():
+            if (folder / "phylogeny" / "dating.txt").exists():
+                status.write_text("OK\tdates\tDATED\t\n")
+            else:
+                status.write_text("FAILED\tunknown\tNO_DATING\tno dating.txt and no recorded "
+                                  "cause: see .command.err in the Nextflow work directory\n")
+        line = status.read_text().rstrip("\n")
+        if line.startswith("OK"):
+            dated += 1
+        else:
+            failed.append(f"{gene}/{event}\t{line}")
+    print(f"[STATUS] {dated} dated, {len(failed)} failed")
+    for line in failed:
+        print(f"[STATUS] {line}")
 
 
 def show_paths(args: argparse.Namespace) -> int:

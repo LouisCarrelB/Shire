@@ -909,6 +909,50 @@ def partition_genes_by_s_exons(
     
 
 
+def prefer_transcript_carrying_all(
+    s_exon_path: str,
+    species: str,
+    exon_ids: List[str],
+    transcripts: List[str],
+) -> List[str]:
+    """Rattrape le repli de pick_subexons_exact (etape 17).
+
+    Cette fonction cherche les transcrits portant TOUS les s-exons du locus, mais
+    seulement parmi les lignes retenues par la fenetre du locus. Quand aucun n'y
+    satisfait, elle se replie sur des transcrits qui n'en portent qu'une PARTIE.
+    Alignement_ESG lit ensuite les coordonnees du transcrit retenu et plantait sur
+    les s-exons qu'il ne porte pas.
+
+    On regarde donc la table COMPLETE de l'espece : si un autre transcrit du meme
+    gene porte l'ensemble des s-exons, on le met en tete. Sinon on ne touche a rien.
+
+    Volontairement conservateur : si `transcripts` contient deja un transcrit
+    complet, la liste est renvoyee telle quelle, donc aucun run existant n'est
+    deplace par ce correctif.
+    """
+    if not exon_ids or not transcripts:
+        return transcripts
+    target = set(map(str, exon_ids))
+    try:
+        df = pd.read_csv(s_exon_path, usecols=["Species", "TranscriptIDCluster", "S_exonID"])
+    except (OSError, ValueError, KeyError):
+        return transcripts
+    df = df[df["Species"].astype(str) == str(species)]
+    if df.empty:
+        return transcripts
+    par_transcrit = (df.groupby("TranscriptIDCluster")["S_exonID"]
+                       .apply(lambda s: set(map(str, s))))
+    deja = [t for t in transcripts if target.issubset(par_transcrit.get(t, set()))]
+    if deja:
+        return transcripts
+    complets = [str(t) for t, ids in par_transcrit.items() if target.issubset(ids)]
+    if not complets:
+        return transcripts
+    print("[INFO] transcript(s) %s carry only part of %s; preferring %s, which carries all"
+          % ("|".join(map(str, transcripts)), "/".join(sorted(target)), "|".join(complets)))
+    return complets + [t for t in transcripts if str(t) not in set(complets)]
+
+
 def write_min_ases(
         event_path: str,
     output_txt: str,
@@ -1084,6 +1128,8 @@ def main():
         if args.species_locus is None:
             args.species_locus = "homo_sapiens"
         transcript_ids, exon_ids = pick_subexons_exact(s_exon_path, args.locus, args.species_locus)
+        transcript_ids = prefer_transcript_carrying_all(
+            s_exon_path, args.species_locus, exon_ids, transcript_ids)
         if not exon_ids:
             error_path = os.path.join(args.output_dir, "error.txt")
             os.makedirs(args.output_dir, exist_ok=True)

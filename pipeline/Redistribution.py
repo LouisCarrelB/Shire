@@ -620,13 +620,13 @@ def generate_hmm_profile(msa_file, hmm_file):
 
 
 
-def generate_hmmer(msa_file, hmm_file):
+def generate_hmmer(msa_file, hmm_file, options=""):
     """
     Génère un profil HMM à partir d'un alignement multiple (MSA) en utilisant hmmbuild.
     """
     try:
         #can use --wblosum to clusterise sequence (62% by default)
-        cmd = f"hmmbuild --amino {hmm_file} {msa_file}"
+        cmd = f"hmmbuild --amino {options} {hmm_file} {msa_file}"
         subprocess.run(cmd, shell=True, check=True)
   
     except subprocess.CalledProcessError as e:

@@ -259,7 +259,7 @@ process TRANSCRIPTS {
         } > "\${_ases}.tmp" && mv "\${_ases}.tmp" "\${_ases}" || true
       fi
       find "\${gene_folder}/\${shire_dir}" -mindepth 1 -maxdepth 1 \
-        ! -name "MSA_input" ! -name "error.txt" ! -name "ases.txt" \
+        ! -name "MSA_input" ! -name "error.txt" ! -name "status.txt" ! -name "ases.txt" \
         -exec rm -rf {} + 2>/dev/null || true
     fi
   }
@@ -309,6 +309,10 @@ process CHECK_EVENT_DIR {
 
   if [ ! -d "\${gene_folder}/\${shire_dir}" ]; then
     echo "[ERROR] Missing folder: \${gene_folder}/\${shire_dir}" >&2
+    # errorStrategy 'ignore' : sans trace ecrite, cet echec serait invisible.
+    mkdir -p "\${gene_folder}/\${shire_dir}"
+    echo "[CHECK_EVENT_DIR] Missing folder: \${gene_folder}/\${shire_dir}" \
+      > "\${gene_folder}/\${shire_dir}/error.txt"
     exit 1
   fi
 
@@ -389,16 +393,28 @@ process ALIGN_LABEL {
   info_file="\${label_dir}/info.txt"
   a3m_file="\${label_dir}/0.a3m"
 
-  [ -f "\${info_file}" ] || { echo "[ERROR] Missing info.txt: \${info_file}" >&2; exit 1; }
-  [ -f "\${a3m_file}" ] || { echo "[ERROR] Missing 0.a3m: \${a3m_file}" >&2; exit 1; }
+  # meme raison que plus bas : sans trace dans le dossier de l'event, un echec
+  # absorbe par errorStrategy 'ignore' ne laisse aucun diagnostic.
+  die() {
+    echo "\$1" >&2
+    mkdir -p "\${gene_folder}/\${shire_dir}"
+    echo "[ALIGN_LABEL ${label}] \$1" > "\${gene_folder}/\${shire_dir}/error.txt"
+    exit 1
+  }
+
+  [ -f "\${info_file}" ] || die "[ERROR] Missing info.txt: \${info_file}"
+  [ -f "\${a3m_file}" ] || die "[ERROR] Missing 0.a3m: \${a3m_file}"
 
   gene_id_query="\$(grep -m1 '^GeneID:' "\${info_file}" | cut -d':' -f2- | xargs || true)"
   transcript_id="\$(grep -m1 '^TranscriptID:' "\${info_file}" | cut -d':' -f2- | xargs || true)"
 
-  [ -n "\${gene_id_query}" ] || { echo "[ERROR] GeneID not found in \${info_file}" >&2; exit 1; }
-  [ -n "\${transcript_id}" ] || { echo "[ERROR] TranscriptID not found in \${info_file}" >&2; exit 1; }
+  [ -n "\${gene_id_query}" ] || die "[ERROR] GeneID not found in \${info_file}"
+  [ -n "\${transcript_id}" ] || die "[ERROR] TranscriptID not found in \${info_file}"
 
-  python3 "${projectDir}/Alignement_ESG.py" \
+  # errorStrategy 'ignore' laisse un event echouer sans tuer le gene, mais le
+  # .command.err part avec le work-dir : on recopie donc le diagnostic dans le
+  # dossier de l'event, ou reorganize_outputs.py et l'utilisateur le trouveront.
+  if ! python3 "${projectDir}/Alignement_ESG.py" \
     "${gene}" \
     "\${transcript_id}" \
     "\${a3m_file}" \
@@ -412,7 +428,17 @@ process ALIGN_LABEL {
     --lvl_filter_del ${params.lvl_filter_del} \
     ${params.absence_flancs_adjacents ? "--absence_flancs_adjacents" : ""} \
     --extand \
-    ${params.all_path_and_filter ? "--all_path_and_filter" : params.all_path ? "--all_path" : ""}
+    ${params.all_path_and_filter ? "--all_path_and_filter" : params.all_path ? "--all_path" : ""} \
+    2> align_label.err ; then
+    cat align_label.err >&2
+    mkdir -p "\${gene_folder}/\${shire_dir}"
+    {
+      echo "[ALIGN_LABEL ${label}] Alignement_ESG.py failed"
+      tail -n 40 align_label.err
+    } > "\${gene_folder}/\${shire_dir}/error.txt"
+    exit 1
+  fi
+  cat align_label.err >&2
 
   echo "OK" > align_label.done
   """
@@ -444,13 +470,21 @@ process CHECK_READY_ALIGN {
   alignment_dir="\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/"
   thoraxe_table="\${gene_folder}/thoraxe/s_exon_table.csv"
 
-  [ -f "\${thoraxe_table}" ] || { echo "[ERROR] Missing: \${thoraxe_table}" >&2; exit 1; }
+  # errorStrategy 'ignore' : on laisse une trace dans le dossier de l'event.
+  die() {
+    echo "\$1" >&2
+    mkdir -p "\${gene_folder}/\${shire_dir}"
+    echo "[CHECK_READY_ALIGN] \$1" > "\${gene_folder}/\${shire_dir}/error.txt"
+    exit 1
+  }
 
-  [ -f "\${alignment_dir}/can_ali.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/can_ali.fasta" >&2; exit 1; }
-  [ -f "\${alignment_dir}/seed_CAN.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/seed_CAN.fasta" >&2; exit 1; }
+  [ -f "\${thoraxe_table}" ] || die "[ERROR] Missing: \${thoraxe_table}"
+
+  [ -f "\${alignment_dir}/can_ali.fasta" ] || die "[ERROR] Missing: \${alignment_dir}/can_ali.fasta"
+  [ -f "\${alignment_dir}/seed_CAN.fasta" ] || die "[ERROR] Missing: \${alignment_dir}/seed_CAN.fasta"
   if [ "${event_type}" != "cassette" ] && [ "${has_msa_input ? 'true' : 'false'}" != "true" ]; then
-    [ -f "\${alignment_dir}/alt_ali.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/alt_ali.fasta" >&2; exit 1; }
-    [ -f "\${alignment_dir}/seed_ALT.fasta" ] || { echo "[ERROR] Missing: \${alignment_dir}/seed_ALT.fasta" >&2; exit 1; }
+    [ -f "\${alignment_dir}/alt_ali.fasta" ] || die "[ERROR] Missing: \${alignment_dir}/alt_ali.fasta"
+    [ -f "\${alignment_dir}/seed_ALT.fasta" ] || die "[ERROR] Missing: \${alignment_dir}/seed_ALT.fasta"
   fi
 
   echo "OK" > align.done
@@ -487,7 +521,19 @@ process REDISTRIB {
   output_base_for_gene="\$(dirname "${params.output_base}")"
   alignment_dir="\${gene_folder}/\${shire_dir}/New_alignement/exclusif_paths/"
 
-  python3 -u "${projectDir}/Prepare_redistribution.py" "${gene}" "${params.base_dir}" "\${output_base_for_gene}" "\${shire_dir}"
+  # errorStrategy 'ignore' : ces deux scripts sont sur le chemin critique, un echec
+  # muet retirerait l'event du canal sans laisser de diagnostic.
+  trace_echec() {
+    mkdir -p "\${gene_folder}/\${shire_dir}"
+    {
+      echo "[REDISTRIB] \$1 failed for ${gene}/${event}"
+      tail -n 40 redistrib.err 2>/dev/null || true
+    } > "\${gene_folder}/\${shire_dir}/error.txt"
+  }
+
+  python3 -u "${projectDir}/Prepare_redistribution.py" "${gene}" "${params.base_dir}" "\${output_base_for_gene}" "\${shire_dir}" \
+    2> redistrib.err || { cat redistrib.err >&2; trace_echec "Prepare_redistribution.py"; exit 1; }
+  cat redistrib.err >&2
 
   python3 -u "${projectDir}/Redistribution.py" "${gene}" "${params.base_dir}" "\${output_base_for_gene}" "\${shire_dir}" \
     --filter_evalue ${params.filter_evalue} \
@@ -501,7 +547,9 @@ process REDISTRIB {
     --vote_min_agree ${params.vote_min_agree} \
     --vote_agree_frac ${params.vote_agree_frac} \
     --ali_can "\${alignment_dir}/can_ali.fasta" \
-    --ali_alt "\${alignment_dir}/alt_ali.fasta"
+    --ali_alt "\${alignment_dir}/alt_ali.fasta" \
+    2> redistrib.err || { cat redistrib.err >&2; trace_echec "Redistribution.py"; exit 1; }
+  cat redistrib.err >&2
 
   echo "OK" > redistrib.done
   """
@@ -674,9 +722,24 @@ process DATE_A3M {
       ${params.ott_dir               ? "--ott_dir '${params.ott_dir}'"                               : ""} \
       ${params.reconstruction_method ? "--reconstruction_method ${params.reconstruction_method}"     : ""} \
       ${ (params.msa_input_path ?: "").toString().trim() ? "--omic" : "" } \
-      || echo "[WARN] date_by_two_msa (A3M) failed for ${gene}/${event}"
+      2> date_a3m.err || {
+        # L'ancien "|| echo [WARN]" rendait l'echec invisible : le .done etait ecrit,
+        # le process sortait en 0, REORGANIZE_OUTPUTS rangeait l'event proprement et
+        # on se retrouvait avec un phylogeny/ sans dating.txt et aucune trace. On
+        # n'ecrit PAS error.txt ici (reorganize_outputs.py supprimerait l'arbre), mais
+        # dating_error.txt, qu'il preserve et signale.
+        cat date_a3m.err >&2
+        {
+          echo "[DATE_A3M] date_by_two_msa.py failed for ${gene}/${event}"
+          tail -n 40 date_a3m.err
+        } > "\${gene_folder}/\${shire_dir}/dating_error.txt"
+      }
+    cat date_a3m.err >&2 || true
   else
-    echo "[WARN] A3M dating skipped (missing ali_* or table)."
+    echo "[WARN] A3M dating skipped (missing ali_* or table)." >&2
+    mkdir -p "\${gene_folder}/\${shire_dir}"
+    echo "[DATE_A3M] skipped: missing alt_ali.fasta, can_ali.fasta or s_exon_table.csv" \
+      > "\${gene_folder}/\${shire_dir}/dating_error.txt"
   fi
 
   echo "OK" > date_a3m.done

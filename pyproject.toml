@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shire"
-version = "1.0.0"
+version = "1.1.0"
 description = "Dating the emergence of an alternative splicing event from an alignment of homologues"
 readme = "README.md"
 license = { file = "LICENSE" }

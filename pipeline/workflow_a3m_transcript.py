@@ -12,6 +12,7 @@ from Bio.SeqRecord import SeqRecord
 from Bio import SeqIO
 import editdistance
 
+from event_status import catch_crashes, reset, write_failure
 from plot_big_msa import plot_msa_v2, d_aa_id, annotate_a3m_file_with_plot_identity
 
 def write_unaligned_msa(gene_dir: Path, out_fasta: Path):
@@ -31,7 +32,7 @@ def write_unaligned_msa(gene_dir: Path, out_fasta: Path):
         # build concatenated sequence
         seq = []
         for exon in row['Path'].split('/'):
-            if exon in ('start','stop') or exon.startswith('0_'): continue
+            if exon in ('start','stop'): continue
             seq.append(s_tab.get((gid, tid, exon), 'N'*4))
         full = ''.join(seq)
         # create one SeqRecord per transcript
@@ -158,6 +159,8 @@ def write_msa_input_error(error_path: Path, message: str):
     error_path.parent.mkdir(parents=True, exist_ok=True)
     with open(error_path, "w") as handle:
         handle.write(message.rstrip() + "\n")
+    code = "QUERY_NOT_IN_ESG" if "any thoraxe sequence" in message else "BAD_INPUT_MSA"
+    write_failure(error_path.parent, "transcripts", code, message)
 
 
 def find_alignment_input(msa_input_path: str, gene_name: str):
@@ -226,6 +229,8 @@ def main(gene_name, base_dir, output_dir,shire_dir,event_type, event_id=None, al
     os.makedirs(msa_results_dir, exist_ok=True)
 
     error_path = Path(os.path.join(output, 'error.txt'))
+    reset(output)
+    catch_crashes(output, "transcripts")
    
 
     print(f"Generating ases.txt for gene {gene_name}")
@@ -266,6 +271,7 @@ def main(gene_name, base_dir, output_dir,shire_dir,event_type, event_id=None, al
     if result.returncode != 0:
         print("Error generating ases.txt:")
         print(result.stderr)
+        write_msa_input_error(error_path, "Error generating ases.txt: " + (result.stderr or "").strip())
         sys.exit(1)
     else:
         print(result.stdout)
@@ -393,6 +399,9 @@ def main(gene_name, base_dir, output_dir,shire_dir,event_type, event_id=None, al
             can_target = pick_cluster(canonical_transcript, can_id)
             if not can_target:
                 print("Unable to resolve canonical transcript from ases.txt for cassette mode.")
+                write_msa_input_error(
+                    error_path,
+                    "Unable to resolve canonical transcript from ases.txt for cassette mode.")
                 sys.exit(1)
             labeled_targets = {"can": can_target}
         elif event_type == "mut_exclusive":
@@ -402,10 +411,16 @@ def main(gene_name, base_dir, output_dir,shire_dir,event_type, event_id=None, al
                 print("Unable to resolve canonical/alternative transcripts from ases.txt for mut_exclusive mode.")
                 print(f"canonical_transcript={canonical_transcript!r}")
                 print(f"alternative_transcript={alternative_transcript!r}")
+                write_msa_input_error(
+                    error_path,
+                    "Unable to resolve canonical/alternative transcripts from ases.txt for "
+                    f"mut_exclusive mode. canonical_transcript={canonical_transcript!r} "
+                    f"alternative_transcript={alternative_transcript!r}")
                 sys.exit(1)
             labeled_targets = {"can": can_target, "alt": alt_target}
         else:
             print(f"Unsupported event_type={event_type!r}")
+            write_msa_input_error(error_path, f"Unsupported event_type={event_type!r}")
             sys.exit(1)
 
         print(f"Labeled transcript targets: {labeled_targets}")
@@ -436,11 +451,17 @@ def main(gene_name, base_dir, output_dir,shire_dir,event_type, event_id=None, al
                 if result.returncode != 0:
                     print("Error generating FASTA files:")
                     print(result.stderr)
+                    write_msa_input_error(
+                        error_path,
+                        "Error generating FASTA files: " + (result.stderr or "").strip())
                     sys.exit(1)
 
                 generated_fastas = sorted(Path(tmpdir).rglob("transcript.fasta"))
                 if not generated_fastas:
                     print(f"No transcript.fasta generated for label={label}, target={target}")
+                    write_msa_input_error(
+                        error_path,
+                        f"No transcript.fasta generated for label={label}, target={target}")
                     sys.exit(1)
 
                 selected_fasta = generated_fastas[0]

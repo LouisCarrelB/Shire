@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover
 
 
 
+from event_status import catch_crashes, write_failure
 from requests.adapters import HTTPAdapter
 from requests.exceptions import ReadTimeout, ConnectionError, HTTPError
 from urllib3.util.retry import Retry
@@ -2519,6 +2520,8 @@ def reconstruct_hard_dollo(dated_tree, output_tsv_path: str, output_folder: str,
         if missing:
             print(f"[WARN] la requete ({', '.join(sorted(missing))}) ne porte pas l'exon "
                   f"apres filtrage : evenement non datable, pas de date.txt")
+            write_failure(os.path.dirname(os.path.normpath(output_folder)), "dates", "QUERY_NOT_CARRIER",
+                          f"{', '.join(sorted(missing))} is not among the {len(carriers)} carrier genera after filtering")
             return None
         print(f"[INFO] hard_dollo: b* contraint a contenir {', '.join(sorted(anchors))}")
 
@@ -3075,6 +3078,8 @@ def main():
     if not os.path.exists(output_folder):
         os.makedirs(output_folder)
 
+    catch_crashes(os.path.dirname(os.path.normpath(output_folder)), "dates")
+
     # Echoue tout de suite si la taxonomie n'est pas en place, plutot qu'apres
     # la construction des tables d'organismes.
     resolve_ott_dir(args.ott_dir, args.timetree_dir)
@@ -3246,6 +3251,7 @@ def main():
    
     except Exception as e:
         print(f"[ERROR] Failed to process tree: {e}") 
+        write_failure(os.path.dirname(os.path.normpath(output_folder)), "dates", "CRASH", f"{type(e).__name__}: {e}")
         with open(os.path.join(output_folder, "final_tree.nwk"), "w") as f:
             f.write("")
         if not os.path.exists(os.path.join(output_folder, "date.txt")):

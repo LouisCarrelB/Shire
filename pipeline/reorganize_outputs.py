@@ -588,7 +588,23 @@ def build_phylogeny(event_dir: Path, target_dir: Path, warnings: list[str], mode
     else:
         add_phylogeny_warning(f"missing Newick tree in {source_dir}")
 
-    copy_candidate(source_dir, ["date.txt"], target_dir / "dating.txt", warnings)
+    # copy_candidate n'avertit QUE si required=True : sans ca, un event qui a un arbre
+    # mais pas de date sortait sans le moindre signal. C'est ainsi que 3 events du run
+    # des 2 611 ont ete ranges proprement, avec phylogeny/ et sans dating.txt, et que
+    # personne ne l'a vu. On arme le controle et on le persiste dans le dossier de
+    # l'event : date_by_two_msa.py sort en 0 meme quand il ne date rien, donc aucun
+    # code de retour ne peut le detecter en amont.
+    if not copy_candidate(source_dir, ["date.txt"], target_dir / "dating.txt",
+                          warnings, required=True):
+        add_phylogeny_warning(
+            f"missing date.txt in {source_dir}: the event has a tree but no dating")
+        try:
+            (event_dir / "dating_error.txt").write_text(
+                f"[reorganize_outputs] missing date.txt in {source_dir}\n"
+                "date_by_two_msa.py produced a tree but no dating: the event cannot be dated.\n",
+                encoding="utf-8")
+        except OSError as exc:
+            warnings.append(f"dating_error.txt not written: {exc}")
 
     # SVG. Par défaut : SCHÉMA simplifié (tree_schema.svg) via make_simple_trees_asis.
     # Le full tree annoté (tree.svg) n'est copié que si --render-full-tree a été
@@ -846,7 +862,7 @@ def reorganize_outputs(output_base: Path, gene: str, event: str, all_path: bool 
     has_error = any(f.exists() for f in error_files)
     if has_error:
         write_parameters(event_dir, gene, event, mode, settings or {}, warnings)
-        keep = {event_dir / "ases.txt", event_dir / "parameters.txt",
+        keep = {event_dir / "ases.txt", event_dir / "parameters.txt", event_dir / "status.txt",
                 *(f for f in error_files if f.exists())}
         for child in sorted(event_dir.iterdir()):
             if child not in keep:
@@ -877,6 +893,15 @@ def reorganize_outputs(output_base: Path, gene: str, event: str, all_path: bool 
     if candidates_src.exists():
         shutil.copy2(candidates_src, candidates_dst)
 
+    # dating_error.txt : DATE_A3M a echoue sans que le pipeline s'arrete. L'event garde
+    # son arbre mais n'a pas de date, et sans ce fichier l'absence de dating.txt serait
+    # la seule trace -- c'est ainsi que 3 events du run des 2 611 sont passes inapercus.
+    # On le preserve et on le remonte dans les avertissements de parameters.txt.
+    dating_error = event_dir / "dating_error.txt"
+    if dating_error.exists():
+        first = dating_error.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+        warnings.append("dating failed: " + (first[0] if first else "see dating_error.txt"))
+
     # parameters.txt is written last: it reads the query description from the
     # MSA_input folder that build_msa_input has just put in place.
     write_parameters(event_dir, gene, event, mode, settings or {}, warnings)
@@ -884,7 +909,9 @@ def reorganize_outputs(output_base: Path, gene: str, event: str, all_path: bool 
     keep = {msa_input_target, msa_output_target, phylogeny_target,
             event_dir / "ases.txt",
             event_dir / "parameters.txt",
-            event_dir / "candidates_scores.csv"}
+            event_dir / "status.txt",
+            event_dir / "candidates_scores.csv",
+            dating_error}
     for child in sorted(event_dir.iterdir()):
         if child not in keep:
             shutil.rmtree(child) if child.is_dir() else child.unlink()

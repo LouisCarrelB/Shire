@@ -26,6 +26,7 @@ import warnings
 import matplotlib.pyplot as plt
 
 from Redistribution import cons_hmm,compute_e_value_with_hmmer,generate_hmmer,align_cons_to_msa,compute_e_value_for_Ensembl,consensus_from_msa,filtered_msa
+from event_status import catch_crashes, write_failure
 from MSA_entropy_plot import calculate_gap_proportion, create_msa_logo_colored
 
 
@@ -656,7 +657,7 @@ def adding_sequences(
 
 def verify_exon(exon_id, query_transcript_id, s_exon_table_path):
     ''' Vérifie si une séquence d'exon est présente dans le fichier CSV.'''
-    s_exon_table = pd.read_csv(s_exon_table_path)
+    s_exon_table = pd.read_csv(s_exon_table_path, keep_default_na=False, na_values=[''])
     matching_rows = s_exon_table[(s_exon_table['S_exonID'] == exon_id) & (s_exon_table['TranscriptIDCluster'] == query_transcript_id)]
     if len(matching_rows) == 0:
         # Aucune ligne correspondante trouvée, retourner False
@@ -875,7 +876,7 @@ def cut_concatenated_fasta(input_fasta,
 
 def create_msa_from_s_exon_table(s_exon_table_path, exon_id, query_transcrit_id, nouveau_repertoire):
     ''' Create an MSA file from the s_exon_table for the given exon_id and query_transcrit_id '''
-    s_exon_table = pd.read_csv(s_exon_table_path)
+    s_exon_table = pd.read_csv(s_exon_table_path, keep_default_na=False, na_values=[''])
     matching_rows = s_exon_table[(s_exon_table['S_exonID'] == exon_id) & (s_exon_table['TranscriptIDCluster'] == query_transcrit_id)]
     sequences = []
     for index, row in matching_rows.iterrows():
@@ -937,7 +938,23 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
     os.makedirs(exons_msa_dir, exist_ok=True)
 
 
-    neighbor_groups = compute_group_neighbors(query_exon_paths[0], exons_id_red, exon_coordinates_transcript,min_residues= min_residues_for_neighbor)
+    _tab = pd.read_csv(s_exon_table_path, usecols=['S_exonID', 'TranscriptIDCluster', 'GeneID', 'S_exon_Sequence'], keep_default_na=False, na_values=[''])
+    _tab = _tab[(_tab['GeneID'] == query_gene_id) & (_tab['TranscriptIDCluster'] == query_transcrit_id)]
+    empty_exons = set(_tab.loc[_tab['S_exon_Sequence'].isna(), 'S_exonID'])
+    # L'event doit etre porte par la requete : sinon les coordonnees n'existent pas.
+    event_dir = os.path.dirname(os.path.normpath(inter_path))
+    absents = [x for x in exons_id_red if x not in exon_coordinates_transcript]
+    if absents:
+        write_failure(event_dir, "align", "QUERY_LACKS_EXON",
+                      f"query {query_gene_id} {query_transcrit_id} does not carry s-exon(s) {'/'.join(absents)}")
+        sys.exit(1)
+    # s-exons de longueur nulle : sans residu, ils ne servent ni d'event ni de flanc.
+    exons_id_red[:] = [x for x in exons_id_red if x not in empty_exons]
+    if not exons_id_red:
+        write_failure(event_dir, "align", "EMPTY_EVENT", "every s-exon of the event has a zero-length sequence")
+        sys.exit(1)
+    core_exons = list(exons_id_red)
+    neighbor_groups = compute_group_neighbors(query_exon_paths[0], exons_id_red, exon_coordinates_transcript,min_residues= min_residues_for_neighbor, empty_exons=empty_exons)
 
     max_protein_len = max(
                     (int(coords.get("end", 0))
@@ -969,6 +986,21 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
         exons_id_red[:] = extended_exons
     else :
         exons_id_red_not_extand = exons_id_red
+
+    # Les coordonnees viennent du transcrit retenu, les listes de s-exons de la ligne
+    # d'ASE : les deux peuvent diverger quand le transcrit designe comme forme presente
+    # ne porte pas les s-exons de l'event. Les acces nus en aval levaient alors un
+    # KeyError, que l'errorStrategy 'ignore' d'ALIGN_LABEL faisait disparaitre sans
+    # laisser le moindre diagnostic. Un seul controle ici couvre tous ces acces.
+    _attendus = {exons_id_red[0], exons_id_red[-1],
+                 exons_id_red_not_extand[0], exons_id_red_not_extand[-1]}
+    _manquants = sorted(e for e in _attendus if e not in exon_coordinates_transcript)
+    if _manquants:
+        raise SystemExit(
+            "[ERROR] s-exon(s) %s of the event are absent from the coordinates of the chosen "
+            "transcript: the presence form does not carry the event's own s-exons. "
+            "Known s-exons: %s"
+            % ("/".join(_manquants), "/".join(sorted(exon_coordinates_transcript))))
 
     
 
@@ -1096,6 +1128,7 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
                 realign=realign_concat,
                 filter_gap_sequences=filter_concat,
                 gap_sequence_threshold=filter_gap_threshold,
+                core_exons=core_exons,
             )
            
             #concatenated_hmm = os.path.join(nouveau_repertoire_msa_red, "can_event.hmm")
@@ -1108,7 +1141,6 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
             sequences_msa = list(SeqIO.parse(output_fasta, "fasta"))
             # Path for not extanded exon (if extand is True)
             if extand :
-                
                 #Take input fasta and create another input fasta 
                 cut_concatenated_fasta(output_fasta, exons_id_red_not_extand,exons_id_red,exon_coordinates_transcript,query_gene_id,cut_extand)
 
@@ -1121,7 +1153,7 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
                 print(f"Extanded exon positions: start {exon_start_init}, end {exon_end_final}")
 
                 #generate_hmm_profile(output_fasta, concatenated_hmm)
-                generate_hmmer(output_fasta, concatenated_hmm_hmmer)
+                generate_hmmer(output_fasta, concatenated_hmm_hmmer, "--fragthresh 1")
                 #Create an not extand msa 
                 input_fasta_not_extand = os.path.join(nouveau_repertoire, "concatenated_event_base_not_extand.fasta")
                 output_fasta_not_extand = create_and_filter_concatenated_alignment(
@@ -1133,6 +1165,7 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
                     realign=realign_concat,
                     filter_gap_sequences=filter_concat,
                     gap_sequence_threshold=filter_gap_threshold,
+                    core_exons=core_exons,
                 )
                 concatenated_hmm_not_extand = os.path.join(nouveau_repertoire_msa_red, "event_not_extand.hmm")
                 #generate_hmm_profile(output_fasta_not_extand, concatenated_hmm_not_extand)
@@ -1172,13 +1205,20 @@ def process_transcript(query_gene_id, GAP, IDENTITY, inter_path, msa_directory, 
 
             hmm_profile_seed = os.path.join(nouveau_repertoire_msa_red, "can_seed_hmmer.hmm")
             ali2 = list(SeqIO.parse(output_fasta, "fasta"))
-            generate_hmmer(output_fasta, hmm_profile_seed)
+            # Un gene sans le flanc (ou un bout de l'exon) ne dit rien de ces positions : bord inconnu, pas deletion.
+            generate_hmmer(output_fasta, hmm_profile_seed, "--fragthresh 1")
             big_msa_filtered = os.path.join(nouveau_repertoire,"msa_s_exon_EVENT.fasta")
             msa = list(SeqIO.parse(big_msa_event, "fasta"))
           
             #Clean filtration but maybe to remove 
             filter_msa, no_filtered_msa = filtered_msa(msa, filter_evalue, hmm_profile_seed, nouveau_repertoire, output_fasta, info_filtr, "cassette", bit_threshold=filter_bit, bit_res_threshold=filter_bit_res)
             AlignIO.write(MultipleSeqAlignment(filter_msa), big_msa_filtered, "fasta")
+            if not filter_msa:
+                own = next((re.search(r"e-value=(\S+)", r.description) for r in no_filtered_msa if r.id == query_gene_id), None)
+                write_failure(event_dir, "align", "NO_CARRIER",
+                              f"no sequence passes --filter_evalue {filter_evalue}; query itself: e-value "
+                              f"{own.group(1) if own else 'NA'}, seed {len(ali2)} sequence(s), "
+                              f"{len(str(ali2[0].seq).replace('-', '')) if ali2 else 0} aa")
             AlignIO.write(MultipleSeqAlignment(no_filtered_msa), os.path.join(nouveau_repertoire, "msa_s_exon_cassette_no_filtered.fasta"), "fasta")
 
     #Donor and Acceptor computing 
@@ -1364,7 +1404,7 @@ def find_transcript_exons_and_type(ases_txt_path, transcript_id):
         return None, None
 
 
-def create_concatenated_fasta_seed(msa_dir, exon_ids, output_fasta):
+def create_concatenated_fasta_seed(msa_dir, exon_ids, output_fasta, core_exons=None, query_gene_id=None):
     """
     Concatène les fichiers MSA exon par exon et crée un fichier FASTA contenant les séquences concaténées.
     
@@ -1401,6 +1441,28 @@ def create_concatenated_fasta_seed(msa_dir, exon_ids, output_fasta):
         return None
 
     alignments = [AlignIO.read(filename, "fasta") for filename in file_names]
+    if core_exons:
+        noms = [os.path.basename(f)[len("msa_s_exon_"):-len(".fasta")] for f in file_names]
+        coeur = [a for n, a in zip(noms, alignments) if n in set(core_exons)]
+        if coeur:
+            # Un gene porte l'exon s'il a au moins la moitie des residus de la requete. Exiger
+            # tous ses s-exons, ou les flancs, viderait la seed des qu'un petit morceau est propre
+            # a quelques genes (DIMT1 : 2 aa sur 25, 4 genes gardes sur 195).
+            porte, total = {}, 0
+            for a in coeur:
+                requete = next((str(r.seq) for r in a if r.id == query_gene_id), "")
+                cols = [i for i, c in enumerate(requete) if c != "-"]
+                total += len(cols)
+                for r in a:
+                    porte[r.id] = porte.get(r.id, 0) + sum(r.seq[i] != "-" for i in cols)
+            garde = {i for i, n in porte.items() if 2 * n >= total}
+            print(f"[seed] {len(garde)} genes carry the exon")
+            # Tous les porteurs sont gardes : un morceau (ou un flanc) absent devient un gap.
+            tables = [({r.id: str(r.seq) for r in a}, a.get_alignment_length()) for a in alignments]
+            recs = [SeqRecord(Seq("".join(t.get(i, "-" * L) for t, L in tables)), id=i, description="")
+                    for i in sorted(garde)]
+            SeqIO.write(MultipleSeqAlignment(recs), output_fasta, "fasta")
+            return output_fasta
     common_ids = set(record.id for record in alignments[0])
     for align in alignments[1:]:
         common_ids.intersection_update(set(record.id for record in align))
@@ -1426,8 +1488,9 @@ def create_and_filter_concatenated_alignment(
     realign=False,
     filter_gap_sequences=False,
     gap_sequence_threshold=0.70,
+    core_exons=None,
 ):
-    base_seed = create_concatenated_fasta_seed(msa_dir, exon_ids, base_fasta)
+    base_seed = create_concatenated_fasta_seed(msa_dir, exon_ids, base_fasta, core_exons=core_exons, query_gene_id=gene_id)
     if base_seed is None:
         return None
     filter_alignment_by_reference_file(
@@ -1648,7 +1711,7 @@ def plot_msa_logo_with_gaps(msa_path, output):
     print(f"Logo saved as {output}")
 
 
-def compute_group_neighbors(query_exon_paths, exons_id_red, exon_coordinates, min_residues=3):
+def compute_group_neighbors(query_exon_paths, exons_id_red, exon_coordinates, min_residues=3, empty_exons=()):
     path_list = [ex for ex in query_exon_paths.split('/') if ex]
     exons_set = set(exons_id_red)
 
@@ -1671,10 +1734,14 @@ def compute_group_neighbors(query_exon_paths, exons_id_red, exon_coordinates, mi
     start = min(indices)
     end = max(indices)
 
+    vides = set(empty_exons or ())
     donor, donor_len = [], 0
     pos = start - 1
     while pos >= 0 and donor_len < min_residues:
         exon = path_list[pos]
+        if exon in vides:
+            pos -= 1
+            continue
         donor.insert(0, exon)
         donor_len += exon_length(exon)
         if exon == "start":
@@ -1685,6 +1752,9 @@ def compute_group_neighbors(query_exon_paths, exons_id_red, exon_coordinates, mi
     pos = end + 1
     while pos < len(path_list) and acceptor_len < min_residues:
         exon = path_list[pos]
+        if exon in vides:
+            pos += 1
+            continue
         acceptor.append(exon)
         acceptor_len += exon_length(exon)
         if exon == "stop":
@@ -1817,6 +1887,27 @@ def genes_absence_flancs_adjacents(path_table_path, query_gene_id, event_sexons)
                 break
 
     return retenus, set(chemins) - retenus, paires
+
+
+def genes_portant_l_exon(path_table_path, alternative_path, event_sexons):
+    """Genes dont les transcrits suivant AlternativePath (a defaut, tous) portent l'exon.
+
+    Une ligne d'ASE peut decrire une jonction situee ailleurs que l'exon : toutes les
+    especes ont alors ce chemin, exon compris, et passeraient pour des absences.
+    """
+    cibles, alt = set(event_sexons), [x for x in (alternative_path or "").split("/") if x]
+    if not cibles or not path_table_path or not os.path.isfile(path_table_path):
+        return set()
+    chemins = defaultdict(list)
+    with open(path_table_path, newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            chemins[row["GeneID"]].append(row["Path"].split("/"))
+    porteurs = set()
+    for gene, liste in chemins.items():
+        suivent = [c for c in liste if any(c[i:i + len(alt)] == alt for i in range(len(c) - len(alt) + 1))] if alt else []
+        if all(2 * len(cibles & set(c)) >= len(cibles) for c in suivent or liste):
+            porteurs.add(gene)
+    return porteurs
 
 
 def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_txt_path, msa_deletion_path_output,
@@ -1998,6 +2089,12 @@ def modifiy_deletion_msa(filtered_map, msa_deletion_path, ases_csv_path, ases_tx
                 with open(trace, "w", encoding="utf-8") as fh:
                     fh.write("\n".join(genes_ecartes) + "\n")
 
+    ecartes = set(gene_ids) & genes_portant_l_exon(path_table_path, alternative_path_value,
+                                                   [x for x in (event_sexons_txt or "").split("/") if x])
+    if ecartes:
+        print(f"[absence] {len(ecartes)}/{len(gene_ids)} genes of the alternative path carry the exon: not absences")
+        gene_ids = [g for g in gene_ids if g not in ecartes]
+
     for gene_id in gene_ids:
         gap_seq = "-" * seq_length
         gap_record = SeqRecord(Seq(gap_seq), id=gene_id, description="")
@@ -2150,6 +2247,7 @@ if __name__ == "__main__":
 
     #################################
 
+    catch_crashes(SHIRE, "align")
     path_type, exons_id_red = find_transcript_exons_and_type(ases_txt, query_transcrit_id)
     os.makedirs(nouveau_repertoire_msa_red, exist_ok=True)
     
@@ -2172,6 +2270,7 @@ if __name__ == "__main__":
                     error_path = os.path.join(SHIRE, "error.txt")
                     with open(error_path, "w") as _f:
                         _f.write(f"Input MSA does not contain event of interest (empty s-exons: {empty_sexons})\n")
+                    write_failure(SHIRE, "align", "EMPTY_SEXON", f"no sequence for s-exons {empty_sexons}")
                     print(f"[ERROR] Canonical s-exons with no MSA sequences: {empty_sexons} — stopping.")
                     sys.exit(1)
 
