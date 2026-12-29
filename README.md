@@ -47,10 +47,10 @@ pin the query of each form; leave them empty and Shire picks the most conserved
 transcript carrying the right path, which is convenient but not always the
 transcript you had in mind.
 
-For the dating step, two reference datasets that are too large to ship:
-a [TimeTree](https://timetree.org) release and an
+For the dating step, reference datasets that are too large to ship:
+a [TimeTree](https://timetree.org) release, an
 [Open Tree of Life](https://tree.opentreeoflife.org/about/taxonomy-version)
-taxonomy. See [docs/reference-data.md](docs/reference-data.md).
+taxonomy and, for a ColabFold MSA, the NCBI taxonomy. See [docs/reference-data.md](docs/reference-data.md).
 
 ## Installation
 
@@ -234,8 +234,7 @@ and no `seed_KL.csv`, `MEX.png` or `undecided.fasta` — those three belong to t
 vote.
 
 `phylogeny/dating.txt` is the answer. Its shape follows the reconstruction
-method, not the mode. With the defaults — `fitch` in mode m, `sankoff` in
-mode c — it reads:
+method, not the mode. With `fitch`, the default in mode m, it reads:
 
 ```
 Ancestral state: BOTH
@@ -251,7 +250,7 @@ Clade emergence: Gnathostomata
 Date emergence: 462.0 MYA
 ```
 
-With `--reconstruction-method hard_dollo` the file names the fields differently,
+In mode m, `--reconstruction-method hard_dollo` names the fields differently,
 because the question it answers is different: one form is ancestral and the
 other is the one that emerged.
 
@@ -269,13 +268,14 @@ Viral homologs (CAN): none
 Viral homologs (ALT): none
 ```
 
-A cassette event has one event to date, so one emergence block and no form
-name. Watch out for `Ancestral state:` under `hard_dollo`: it is written as
-`Absence` unconditionally, while the root is itself a candidate gain branch, so
-the field contradicts the reconstruction whenever the root wins — which it does
-in eight of the thirteen published insertion/deletion events. `Clade ancestral`
-equal to `Clade emergence` is the tell; `tree.nwk` is the authority. The
-caveat is spelled out in [docs/outputs.md](docs/outputs.md).
+In mode c, where `hard_dollo` is the default, there is one event to date, so one
+emergence block and no form name. Watch out for `Ancestral state:` under
+`hard_dollo`: it is written as `Absence` unconditionally, while the root is
+itself a candidate gain branch, so the field contradicts the reconstruction
+whenever the root wins — which it does in eight of the thirteen published
+insertion/deletion events. `Clade ancestral` equal to `Clade emergence` is the
+tell; `tree.nwk` is the authority. The caveat is spelled out in
+[docs/outputs.md](docs/outputs.md).
 
 Anything parsing these files has to accept both spellings — the repository's own
 `make_simple_trees_asis.py` does.

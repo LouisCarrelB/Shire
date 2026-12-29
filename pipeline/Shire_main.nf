@@ -99,11 +99,27 @@ def expected_labels = (event_type == 'cassette' || has_msa_input) ? ['can'] : ['
 if( params.timetree_dir && !file(params.timetree_dir.toString()).exists() ) {
   error "--timetree_dir not found: ${params.timetree_dir}"
 }
+if( !params.timetree_dir ) {
+  log.warn "--timetree_dir not given: an MSA whose headers carry no lineage (ColabFold) cannot be dated without the NCBI taxonomy it holds."
+}
 if( params.ott_dir && !file(params.ott_dir.toString()).exists() ) {
   error "--ott_dir not found: ${params.ott_dir}"
 }
 if( params.reconstruction_method in ['hard_dollo','pastml'] && !params.timetree_dir ) {
   error "--reconstruction_method ${params.reconstruction_method} needs --timetree_dir (it runs on a dated tree)."
+}
+// Methode par defaut, fixee ici pour etre ecrite dans parameters.txt. Exon saute :
+// Hard Dollo des que les arbres TimeTree sont la, Sankoff sinon. Formes
+// exclusives : fitch, la date etant le MRCA des porteurs de chaque forme.
+def has_timetree = params.timetree_dir && [
+  'Time_tree/TimeTree v5 Final.nwk',
+  'Time_tree/TTOL v5.1 Species Tree - Internal NCBI ID Labelled.nwk',
+  'ncbi_taxonomy/names.dmp'
+].every { file("${params.timetree_dir}/${it}").exists() }
+def reconstruction_method = params.reconstruction_method ?:
+  (event_type == 'mut_exclusive' ? 'fitch' : has_timetree ? 'hard_dollo' : 'sankoff')
+if( event_type == 'cassette' && !params.reconstruction_method && !has_timetree ) {
+  log.warn "No TimeTree tree under --timetree_dir: skipped exons are dated with sankoff instead of hard_dollo."
 }
 
 def msa_for_label = [:]
@@ -720,7 +736,7 @@ process DATE_A3M {
       --event_type "${event_type}" \
       ${params.timetree_dir          ? "--timetree_dir '${params.timetree_dir}'"                     : ""} \
       ${params.ott_dir               ? "--ott_dir '${params.ott_dir}'"                               : ""} \
-      ${params.reconstruction_method ? "--reconstruction_method ${params.reconstruction_method}"     : ""} \
+      --reconstruction_method ${reconstruction_method} \
       ${ (params.msa_input_path ?: "").toString().trim() ? "--omic" : "" } \
       2> date_a3m.err || {
         # L'ancien "|| echo [WARN]" rendait l'echec invisible : le .done etait ecrit,
@@ -782,7 +798,7 @@ process REORGANIZE_OUTPUTS {
     vote_min_agree        : params.vote_min_agree,
     vote_agree_frac       : params.vote_agree_frac,
     treshold_softmax      : params.treshold_softmax,
-    reconstruction_method : params.reconstruction_method,
+    reconstruction_method : reconstruction_method,
     timetree_dir          : params.timetree_dir,
     ott_dir               : params.ott_dir,
   ])

@@ -52,9 +52,9 @@ adds absences that are mostly missing sequence, and absences at the periphery
 of a clade are exactly what pulls an emergence date deeper.
 
 The reconstruction is then a two-state problem over presence and absence.
-The default method is `sankoff`. `hard_dollo` has to be asked for by name,
-with `--reconstruction-method hard_dollo`; passing `--timetree-dir` on its own
-does not select it, it only makes it available.
+The default method is `hard_dollo`, which runs on a dated tree and so needs the
+TimeTree files under `--timetree-dir`. Without them the event is dated with
+`sankoff`, and the log says so. `parameters.txt` records the method used.
 
 In the final outputs the two states are written PRESENCE and ABSENCE — in the
 file names, in the FASTA headers, in `tree.nwk` and in `species_to_ott.csv`.

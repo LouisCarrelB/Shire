@@ -200,8 +200,8 @@ phylogeny/
 ```
 
 `dating.txt` holds the answer, and its field names follow the reconstruction
-method rather than the mode. Under the defaults — `fitch` in mode m, `sankoff`
-in mode c — mode m gives the ancestral state and one block per form:
+method rather than the mode. Under `fitch`, the default in mode m, it gives the
+ancestral state and one block per form:
 
 ```
 Ancestral state: BOTH
@@ -238,7 +238,8 @@ Viral homologs (ALT): none
 Viral homologues are listed apart because they are excluded from the dating:
 a hit in a virus is more plausibly horizontal transfer than shared ancestry.
 
-In mode c there is one event to date, so one emergence block and no form name.
+In mode c, where `hard_dollo` is the default, there is one event to date, so one
+emergence block and no form name.
 
 One field there does not mean what it says. Under `hard_dollo`, `Ancestral
 state:` is written as `Absence` unconditionally, whereas the root is one of the
@@ -269,7 +270,7 @@ described in [reference-data.md](reference-data.md) — so the two files agree b
 construction. On the published micro-exon runs, 204 of 205 such nodes sit on
 the canonical value to within 0.6 Ma.
 
-Under the defaults, `sankoff` and `fitch`, the tree is the taxonomy tree and
+Under `fitch` and `sankoff` the tree is the taxonomy tree and
 its lengths carry no time at all: you will see small integers. The age in
 `dating.txt` is still a real age — it is read from the clade name, not from the
 tree — but do not try to recover it from this file.
@@ -283,3 +284,6 @@ leaf sets, or take the clade from `dating.txt`.
 `Species`, `Presence`, `GeneIDs_ALT`, `GeneIDs_CAN`, `full_taxonomy`, `OTT ID`,
 `taxo_otol` and `NCBI` — ALT before CAN — with `PRESENCE`/`ABSENCE` substituted
 for `CAN`/`ALT` in mode c, in the values and in the two column names.
+`full_taxonomy` is the lineage read in the MSA header, `Unknown` for a
+ColabFold sequence. A row without an `OTT ID` is not in the tree: a virus, or a
+name Open Tree does not know.

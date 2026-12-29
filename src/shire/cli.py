@@ -276,14 +276,15 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
 
     group = parser.add_argument_group("dating")
     group.add_argument("--timetree-dir", type=Path, default=None,
-                       help="TimeTree directory (Time_tree/*.nwk + ncbi_taxonomy/names.dmp); "
-                            "required by hard_dollo and pastml")
+                       help="TimeTree directory (Time_tree/*.nwk + ncbi_taxonomy/{names,nodes,merged}.dmp); "
+                            "required by hard_dollo and pastml, and for a ColabFold MSA")
     group.add_argument("--ott-dir", type=Path, default=None,
                        help="Open Tree taxonomy directory (taxonomy.tsv + synonyms.tsv). "
                             "Defaults to $SHIRE_OTT_DIR")
     group.add_argument("--reconstruction-method", choices=["sankoff", "hard_dollo", "pastml", "fitch"],
                        default=None,
-                       help="Ancestral reconstruction (default: sankoff in mode c, fitch in mode m)")
+                       help="Ancestral reconstruction (default: hard_dollo in mode c, or sankoff when "
+                            "--timetree-dir holds no TimeTree tree; fitch in mode m)")
 
 
 def build_parser() -> argparse.ArgumentParser:
