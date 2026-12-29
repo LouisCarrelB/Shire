@@ -283,3 +283,6 @@ leaf sets, or take the clade from `dating.txt`.
 `Species`, `Presence`, `GeneIDs_ALT`, `GeneIDs_CAN`, `full_taxonomy`, `OTT ID`,
 `taxo_otol` and `NCBI` — ALT before CAN — with `PRESENCE`/`ABSENCE` substituted
 for `CAN`/`ALT` in mode c, in the values and in the two column names.
+`full_taxonomy` is the lineage read in the MSA header, `Unknown` for a
+ColabFold sequence. A row without an `OTT ID` is not in the tree: a virus, or a
+name Open Tree does not know.

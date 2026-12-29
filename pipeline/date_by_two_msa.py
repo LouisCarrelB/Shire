@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from io import StringIO
-from collections import defaultdict
+from collections import Counter, defaultdict
 import time
 import requests
 import tqdm
@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover
 
 
 
+from ncbi_taxonomy import FILES as NCBI_FILES, NcbiTaxonomy
 from requests.adapters import HTTPAdapter
 from requests.exceptions import ReadTimeout, ConnectionError, HTTPError
 from urllib3.util.retry import Retry
@@ -178,13 +179,13 @@ def _species_db():
 
 
 def _species_from_local(accession):
-    """accession (sans préfixe UniRef100_) -> nom d'espèce, ou None si absent."""
+    """accession (sans préfixe UniRef100_) -> (nom d'espèce, taxid NCBI), ou None si absent."""
     conn = _species_db()
     if conn is None:
         return None
     try:
         row = conn.execute(
-            "SELECT species FROM tax WHERE ac=? LIMIT 1", (accession,)
+            "SELECT species, taxid FROM tax WHERE ac=? LIMIT 1", (accession,)
         ).fetchone()
         sp = row[0] if row and row[0] else None
         # Nœuds de regroupement NCBI (PAS des espèces) : taxonomie non résolue tombée
@@ -196,17 +197,18 @@ def _species_from_local(accession):
         #   (~11 121), "unclassified sequences" (~3 530), "prokaryotic environmental
         #   samples". Les "X environmental sample" avec un vrai taxon X (lignée
         #   complète) sont conservés.
-        if sp and sp.strip().lower() in _NONSPECIES_TAXA:
+        if not sp or sp.strip().lower() in _NONSPECIES_TAXA:
             return None
-        return sp
+        return sp, str(row[1] or "")
     except Exception:
         return None
 
 def get_organism_info(uniprot_id_or_list, timeout=5):
     """
-    Récupère le nom scientifique d’un UniProtKB AC (A…), ou d’une entrée UniParc (UPI…).
-    Accepte un ID unique ou une liste d'IDs, et renvoie un string ou une liste.
-    Retourne 'Unknown' si échec ou timeout.
+    Récupère le nom scientifique et le taxid NCBI d’un UniProtKB AC (A…), ou d’une
+    entrée UniParc (UPI…). Accepte un ID unique ou une liste d'IDs, et renvoie un
+    couple (nom, taxid) ou une liste de couples.
+    Retourne ('Unknown', '') si échec ou timeout.
     """
     # Mode batch: liste/tuple d'IDs -> liste de résultats alignée
     if isinstance(uniprot_id_or_list, (list, tuple)):
@@ -227,7 +229,7 @@ def get_organism_info(uniprot_id_or_list, timeout=5):
         if local:
             return local
         if not _UNIREF_NET_FALLBACK:
-            return "Unknown"
+            return "Unknown", ""
 
     try:
         # 1) UniParc
@@ -238,9 +240,9 @@ def get_organism_info(uniprot_id_or_list, timeout=5):
             parc = r.json()
             xrefs = parc.get("uniParcCrossReferences", [])
             if xrefs:
-                sci = xrefs[0].get("organism", {}).get("scientificName")
-                if sci:
-                    return sci
+                organism = xrefs[0].get("organism") or {}
+                if organism.get("scientificName"):
+                    return organism["scientificName"], str(organism.get("taxonId") or "")
 
         # 2) UniProtKB
         else:
@@ -248,18 +250,18 @@ def get_organism_info(uniprot_id_or_list, timeout=5):
             r = session.get(url, timeout=timeout)
             r.raise_for_status()
             prot = r.json().get("organism", {})
-            return get_organism_name(prot)
+            return get_organism_name(prot), str(prot.get("taxonomy") or "")
 
     except (ReadTimeout, ConnectionError):
         # timeout ou perte de connexion, on retente via le Retry configuré
-        return "Unknown"
+        return "Unknown", ""
     except HTTPError:
         # 404, 5xx non résolus par le retry
-        return "Unknown"
+        return "Unknown", ""
     except Exception:
-        return "Unknown"
+        return "Unknown", ""
 
-    return "Unknown"
+    return "Unknown", ""
 
 
 def get_organism_name(organism_info):
@@ -522,14 +524,67 @@ def format_species_name(name):
     return f"{genus_fmt}_{species_fmt}" if species_fmt else genus_fmt
 
 
-def create_gene_organism_table(msa_file, csv_file, output_file):
+_NCBI = None
+
+
+def _ncbi_taxonomy(timetree_dir):
+    """Taxonomie NCBI, chargee une fois. Elle remplace la lignee absente des MSA ColabFold."""
+    global _NCBI
+    if _NCBI is None:
+        folder = os.path.join(timetree_dir or "", "ncbi_taxonomy")
+        missing = [f for f in NCBI_FILES if not os.path.isfile(os.path.join(folder, f))]
+        if missing or not timetree_dir:
+            # Sans lignee, un nom porte par deux organismes se choisit au hasard :
+            # l'arbre est faux sans que rien n'echoue. On s'arrete.
+            raise FileNotFoundError(
+                f"the species of a ColabFold MSA are resolved with the NCBI taxonomy: "
+                f"{', '.join(missing)} expected in <timetree_dir>/ncbi_taxonomy "
+                f"(timetree_dir: {timetree_dir or 'not given'}). See docs/reference-data.md")
+        _NCBI = NcbiTaxonomy(folder)
+    return _NCBI
+
+
+# Procaryotes sans nom (`gamma proteobacterium`) et symbiotes, qui portent le nom de
+# leur hote (`Solemya velum gill symbiont`). Teste sur le nom complet, ici seulement :
+# dans l'arbre, `[Eubacterium] siraeum` s'ecrit `_eubacterium__siraeum`.
+_UNNAMED_RE = re.compile(r"_\w*(?:bacterium|archaeon|symbionts?)(?=$|[^A-Za-z])", re.IGNORECASE)
+
+
+def _pool_label(name, taxid, ncbi):
+    """Etiquette d'une sequence du pool, ou None si son taxon n'est pas un organisme.
+
+    UniRef nomme une sequence partagee par plusieurs especes d'apres leur ancetre
+    commun (Bilateria, Bovinae), et beaucoup d'entrees viennent de metagenomes ou de
+    symbiotes. L'etiquette ne garde que deux mots, qui suffisent a les deguiser en
+    especes : `marine sediment metagenome` devient Marine_sediment. Le test porte
+    donc sur le nom complet et sur le rang du taxid.
+
+    Un virus garde son nom complet, dont les deux premiers mots sont souvent ceux de
+    l'hote (Bodo saltans virus). Il est liste, jamais place dans l'arbre.
+    """
+    if not name or name == "Unknown":
+        return None
+    lineage = ncbi.names(taxid)
+    full = (lineage[0] if lineage else name).replace(" ", "_")
+    if "Viruses" in lineage or _is_viral_taxon(full):
+        return full[:1].upper() + full[1:]
+    label = format_species_name(name)
+    if any(_is_undatable_taxon(n) or _UNNAMED_RE.search(n) for n in (label, full)):
+        return None
+    if lineage and not ncbi.is_genus_or_below(taxid, name):
+        return None
+    return label
+
+
+def create_gene_organism_table(msa_file, csv_file, output_file, timetree_dir=None):
     """
     Charge un MSA FASTA, récupère pour chaque enregistrement :
     - GeneID (seq_id)
     - Organism (nom formaté)
     - full_taxonomy (depuis extract_id ou 'Unknown')
     - bit/res, miss_inser, e_value (si présents dans la description)
-    Sauvegarde un TSV avec colonnes GeneID, Organism, full_taxonomy, bit/res, miss_inser, e_value.
+    - NCBI_taxid (séquences du pool sans lignée dans l'en-tête)
+    Sauvegarde un TSV avec colonnes GeneID, Organism, full_taxonomy, bit/res, miss_inser, e_value, NCBI_taxid.
     Retourne l'ensemble des organismes uniques formatés.
     """
 
@@ -572,25 +627,35 @@ def create_gene_organism_table(msa_file, csv_file, output_file):
 
     # Résolution batch des IDs UniProt/UniParc (par blocs de 200)
     org_map = {}
+    left_out = {}
     if pending_ids:
+        ncbi = _ncbi_taxonomy(timetree_dir)
         unique_ids = list(dict.fromkeys(pending_ids))
         chunk_size = 200
         for i in range(0, len(unique_ids), chunk_size):
             chunk = unique_ids[i:i + chunk_size]
             chunk_res = get_organism_info(chunk) or []
-            for uid, org in zip(chunk, chunk_res):
-                org_map[uid] = org or "Unknown"
+            for uid, (name, taxid) in zip(chunk, chunk_res):
+                label = _pool_label(name, taxid, ncbi)
+                if label:
+                    org_map[uid] = label, taxid
+                elif name and name != "Unknown":
+                    left_out[uid] = name
+    if left_out:
+        examples = sorted(set(left_out.values()))
+        print(f"[INFO] {len(left_out)} sequences left out, their taxon is not an organism "
+              f"({', '.join(examples[:6])}{', ...' if len(examples) > 6 else ''})")
 
     # Construction finale (même output qu'avant)
     for item in records_cache:
         seq_id = item["seq_id"]
         organism_name = item["organism_name"]
-        if not organism_name:
-            organism_name = org_map.get(seq_id, "Unknown")
+        if organism_name:
+            formatted_name, taxid = format_species_name(organism_name), ""
+        else:
+            formatted_name, taxid = org_map.get(seq_id, ("", ""))
 
-        if organism_name and organism_name != "Unknown":
-            formatted_name = format_species_name(organism_name)
-
+        if formatted_name and organism_name != "Unknown":
             # Extraction des métriques depuis la description
             desc = item["desc"]
             bitres = re.search(r"bit/res=([\d\.]+)", desc)
@@ -603,14 +668,15 @@ def create_gene_organism_table(msa_file, csv_file, output_file):
                 "full_taxonomy": item["tax_field"],
                 "bit/res": bitres.group(1) if bitres else "NA",
                 "miss_inser": miss.group(1) if miss else "NA",
-                "e_value": e_val.group(1) if e_val else "NA"
+                "e_value": e_val.group(1) if e_val else "NA",
+                "NCBI_taxid": taxid
             })
             species_set.add(formatted_name)
 
     with open(output_file, mode="w", newline="") as file:
         writer = csv.DictWriter(
             file,
-            fieldnames=["GeneID", "Organism", "full_taxonomy", "bit/res", "miss_inser", "e_value"],
+            fieldnames=["GeneID", "Organism", "full_taxonomy", "bit/res", "miss_inser", "e_value", "NCBI_taxid"],
             delimiter='\t'
         )
         writer.writeheader()
@@ -710,7 +776,9 @@ def create_combined_species_table(
     Version simple (colonnes identiques à l’original) qui évite les confusions :
     - Une ligne par (Species, macroclade) en interne, MAIS on écrit Species tel quel.
     - Donc plusieurs lignes 'Species' identiques possibles, chacune avec sa taxo cohérente.
-    Colonnes écrites : Species, Presence, GeneIDs_ALT, GeneIDs_CAN, full_taxonomy
+    Colonnes écrites : Species, Presence, GeneIDs_ALT, GeneIDs_CAN, full_taxonomy, et
+    NCBI_taxid, le taxid de la majorité des séquences de la ligne, ou à égalité celui de
+    la première accession (vide si la lignée vient de l'en-tête).
     """
     folder = os.path.dirname(output_file)
     alt_csv = os.path.join(folder, "gene_organism_table_alt.csv")
@@ -719,6 +787,7 @@ def create_combined_species_table(
     gene_map_alt = defaultdict(list)   # key = (Species, Macro) -> [GeneID]
     gene_map_can = defaultdict(list)
     tax_map      = defaultdict(list)   # key = (Species, Macro) -> [tax strings]
+    taxid_map    = defaultdict(dict)   # key = (Species, Macro) -> {GeneID: taxid NCBI}
 
     # Charger ALT
     if os.path.exists(alt_csv):
@@ -730,6 +799,7 @@ def create_combined_species_table(
             key = (sp, macro)
             gene_map_alt[key].append(str(row['GeneID']))
             if tax: tax_map[key].append(tax)
+            if isinstance(row.get('NCBI_taxid'), str): taxid_map[key][str(row['GeneID'])] = row['NCBI_taxid']
     else:
         print(f"Warning: ALT metadata CSV not found: {alt_csv}")
 
@@ -743,6 +813,7 @@ def create_combined_species_table(
             key = (sp, macro)
             gene_map_can[key].append(str(row['GeneID']))
             if tax: tax_map[key].append(tax)
+            if isinstance(row.get('NCBI_taxid'), str): taxid_map[key][str(row['GeneID'])] = row['NCBI_taxid']
     else:
         print(f"Warning: CAN metadata CSV not found: {can_csv}")
 
@@ -760,13 +831,14 @@ def create_combined_species_table(
     with open(output_file, mode='w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(
             f,
-            fieldnames=['Species', 'Presence', 'GeneIDs_ALT', 'GeneIDs_CAN', 'full_taxonomy'],
+            fieldnames=['Species', 'Presence', 'GeneIDs_ALT', 'GeneIDs_CAN', 'full_taxonomy', 'NCBI_taxid'],
             delimiter='\t'
         )
         writer.writeheader()
-        # tri lisible : par Species puis Presence
+        # tri lisible : par Species puis Presence ; le macro-clade départage un genre présent
+        # dans deux règnes, sinon leur ordre changerait d'un lancement à l'autre.
         order = {'CAN':0,'ALT':1,'BOTH':2}
-        for (sp, macro), presence in sorted(combined.items(), key=lambda kv: (kv[0][0], order.get(kv[1], 9))):
+        for (sp, macro), presence in sorted(combined.items(), key=lambda kv: (kv[0][0], order.get(kv[1], 9), kv[0][1])):
             gids_alt = ','.join(sorted(set(gene_map_alt.get((sp, macro), [])))) or 'NA'
             gids_can = ','.join(sorted(set(gene_map_can.get((sp, macro), [])))) or 'NA'
             taxes = ';'.join(sorted(set(tax_map.get((sp, macro), ['Unknown']))))
@@ -775,7 +847,9 @@ def create_combined_species_table(
                 'Presence': presence,
                 'GeneIDs_ALT': gids_alt,
                 'GeneIDs_CAN': gids_can,
-                'full_taxonomy': taxes
+                'full_taxonomy': taxes,
+                'NCBI_taxid': next((t for t, _ in Counter(
+                    t for _, t in sorted(taxid_map[(sp, macro)].items())).most_common(1)), '')
             })
 
     # Retour identique à avant n’est pas critique; on renvoie un dict (sp,macro)->Presence
@@ -861,6 +935,8 @@ def reconstruct_fitch_parsimony(final_nwk, output_tsv_path, output_folder, metho
     STATES = ["CAN", "ALT", "BOTH"]
 
     tree = Tree(final_nwk, format=1)
+    # Fitch n'utilise pas build_dated_tree : filtrage explicite ici, comme pour Sankoff.
+    _prune_undatable_leaves(tree, label="fitch ")
     df = pd.read_csv(output_tsv_path, sep='\t', dtype=str)
 
     # Mapping species → état observé.
@@ -1378,7 +1454,9 @@ def fetch_ott_ids_from_combined_table(
                 break
         ott_to_ncbi[uid] = ncbi_id
 
-    combined_df = pd.read_csv(combined_table_path, sep="\t")
+    combined_df = pd.read_csv(combined_table_path, sep="\t", dtype={"NCBI_taxid": str})
+    taxids = combined_df.pop("NCBI_taxid").fillna("") if "NCBI_taxid" in combined_df.columns else None
+    ncbi = _ncbi_taxonomy(timetree_dir) if taxids is not None and taxids.any() else None
     enriched_rows = []
 
     def _normalize_query(s: str) -> str:
@@ -1494,6 +1572,11 @@ def fetch_ott_ids_from_combined_table(
     for idx, row in combined_df.iterrows():
         raw_name = row["Species"]
         taxonomy = row.get("full_taxonomy", "")  # e.g. tokens separated by ':'
+        # Pas de lignee dans l'en-tete d'un MSA ColabFold : celle du taxid en tient lieu
+        # et departage les homonymes (Eutheria, clade de mammiferes et genre de coleoptere).
+        ncbi_lineage = ncbi.names(taxids[idx]) if ncbi else []
+        if ncbi_lineage:
+            taxonomy = ":".join(x.replace(":", " ") for x in ncbi_lineage)
 
         # ----------------------------
         # Build query name
@@ -1511,7 +1594,8 @@ def fetch_ott_ids_from_combined_table(
         # Always query OTT with the normalized full species label first.
         # Optional fallback to genus-only happens only if full-species lookup has no hits.
         full_q_lower = _normalize_query(raw_name)
-        matches = _collect_matches(full_q_lower)
+        # Un virus n'a pas de position dans l'arbre des especes.
+        matches = [] if "Viruses" in ncbi_lineage else _collect_matches(full_q_lower)
         if not matches and genus_mandatory and genus and not is_metagenome:
             matches = _collect_matches(genus)
 
@@ -3048,7 +3132,7 @@ def main():
     parser.add_argument("--event_type", choices=["cassette", "mut_exclusive"], required=True,
                         help="Type d'événement d'épissage : cassette ou mut_exclusive")
     parser.add_argument("--timetree_dir", default=None,
-                        help="Dossier TimeTree (Time_tree/*.nwk + ncbi_taxonomy/names.dmp)")
+                        help="Dossier TimeTree (Time_tree/*.nwk + ncbi_taxonomy/{names,nodes,merged}.dmp)")
     parser.add_argument("--ott_dir", default=None,
                         help="Dossier d'une release de taxonomie Open Tree "
                              "(taxonomy.tsv + synonyms.tsv). Defaut : $SHIRE_OTT_DIR.")
@@ -3087,9 +3171,9 @@ def main():
     output_alt = os.path.join(output_folder, "gene_organism_table_alt.csv")
     output_can = os.path.join(output_folder, "gene_organism_table_can.csv")
     print("Creating organism tables alt")
-    species_set_alt = create_gene_organism_table(msa_alt_file, s_exon_file, output_alt)
+    species_set_alt = create_gene_organism_table(msa_alt_file, s_exon_file, output_alt, args.timetree_dir)
     print("Creating organism tables can")
-    species_set_can = create_gene_organism_table(msa_can_file, s_exon_file, output_can)
+    species_set_can = create_gene_organism_table(msa_can_file, s_exon_file, output_can, args.timetree_dir)
 
     seed_alt, seed_can = controle_absence_de_seed(output_alt, output_can)
     print("[INFO] sequences de seed : %d du cote absent, %d du cote present"

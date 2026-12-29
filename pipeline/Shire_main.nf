@@ -99,6 +99,9 @@ def expected_labels = (event_type == 'cassette' || has_msa_input) ? ['can'] : ['
 if( params.timetree_dir && !file(params.timetree_dir.toString()).exists() ) {
   error "--timetree_dir not found: ${params.timetree_dir}"
 }
+if( !params.timetree_dir ) {
+  log.warn "--timetree_dir not given: an MSA whose headers carry no lineage (ColabFold) cannot be dated without the NCBI taxonomy it holds."
+}
 if( params.ott_dir && !file(params.ott_dir.toString()).exists() ) {
   error "--ott_dir not found: ${params.ott_dir}"
 }

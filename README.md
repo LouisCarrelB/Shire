@@ -47,10 +47,10 @@ pin the query of each form; leave them empty and Shire picks the most conserved
 transcript carrying the right path, which is convenient but not always the
 transcript you had in mind.
 
-For the dating step, two reference datasets that are too large to ship:
-a [TimeTree](https://timetree.org) release and an
+For the dating step, reference datasets that are too large to ship:
+a [TimeTree](https://timetree.org) release, an
 [Open Tree of Life](https://tree.opentreeoflife.org/about/taxonomy-version)
-taxonomy. See [docs/reference-data.md](docs/reference-data.md).
+taxonomy and, for a ColabFold MSA, the NCBI taxonomy. See [docs/reference-data.md](docs/reference-data.md).
 
 ## Installation
 

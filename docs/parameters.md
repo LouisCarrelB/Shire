@@ -106,7 +106,7 @@ conclude anything about the assignment from moving one axis alone.
 
 | Flag | Default | |
 |---|---|---|
-| `--timetree-dir` | unset | TimeTree release; **required** by `hard_dollo` and `pastml`, which now refuse to run without it rather than falling back |
+| `--timetree-dir` | unset | TimeTree release; **required** by `hard_dollo` and `pastml`, which now refuse to run without it rather than falling back. Its `ncbi_taxonomy/` folder is also **required** for a ColabFold MSA |
 | `--ott-dir` | `$SHIRE_OTT_DIR`, else beside TimeTree | Open Tree taxonomy |
 | `--reconstruction-method` | `sankoff` in mode c, `fitch` in mode m | |
 
